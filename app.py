@@ -3,8 +3,8 @@ import io
 import pandas as pd
 import streamlit as st
 
-st.set_page_config(page_title="Mahsup Motoru", layout="wide")
-st.title("GB Mahsup, Ters Çözüm Ana Para ve Gecikme Zammı Uygulaması")
+st.set_page_config(page_title="Dinamik Mahsup Motoru", layout="wide")
+st.title("Dinamik GB Mahsup Motoru (Adım Adım Ters Çözüm)")
 
 GECIKME_URL = "https://gecikme1.streamlit.app/"
 ANAPARA_URL = "https://anapara.streamlit.app/"
@@ -16,19 +16,21 @@ with st.expander("Hesaplama Ayarları", expanded=True):
         ["Eksik (-)", "Fazla (+)"],
         help="Kopyala-yapıştırda renk bilgisi gelmezse yönü seçin.",
     )
-    eksik_dusum_kurali = col2.selectbox(
-        "Eksik kalemden düşülecek tutar",
-        ["Ana Para", "Fazla Tutarı (Tamamı)"],
-        help="Fazlalığı sıfırlarken eksik beyannamenin kalanından ana para mı yoksa fazla tutar mı düşülsün?",
-    )
-    aylik_oran = col3.number_input(
+    aylik_oran = col2.number_input(
         "Varsayılan aylık oran (yer tutucu)",
         min_value=0.0,
         max_value=1.0,
         value=0.045,
         step=0.005,
         format="%.4f",
-        help="Gerçek hesap fonksiyonunu bağlayana kadar ikili arama (bisection) için kullanılır.",
+        help="Gerçek hesap modülünü bağlayana kadar kullanılır.",
+    )
+    max_adim = col3.number_input(
+        "Güvenlik adım limiti",
+        min_value=10,
+        max_value=10000,
+        value=1000,
+        step=50,
     )
 
 varsayilan_metin = (
@@ -68,7 +70,7 @@ def parse_tr_date(val) -> date:
     raise ValueError(f"Tarih okunamadı: {val}")
 
 
-def hesapla_gecikme_zammi(ana_para: float, vade_tarihi: date, odeme_tarihi: date, oran: float) -> float:
+def hesapla_faiz_zam(ana_para: float, vade_tarihi: date, odeme_tarihi: date, oran: float) -> float:
     """
     Gerçek kullanımda gecikme1.streamlit.app hesap motoru ile değiştirin.
     """
@@ -82,8 +84,7 @@ def ters_cozum_anapara(
     hedef_fazla: float, vade_tarihi: date, odeme_tarihi: date, oran: float
 ) -> tuple[float, float]:
     """
-    Fazlalığı sıfırlamak için ana_para + gecikme_zammi = hedef_fazla olacak
-    (ana_para, gecikme_zammi) çiftini ikili arama ile bulur.
+    ana_para + faiz(ana_para) <= hedef_fazla olacak en yüksek ana_para'yı bulur.
     Gerçek kullanımda anapara.streamlit.app ters çözüm fonksiyonu ile değiştirilebilir.
     """
     gun = max((odeme_tarihi - vade_tarihi).days, 0)
@@ -93,15 +94,15 @@ def ters_cozum_anapara(
     lo, hi = 0.0, hedef_fazla
     for _ in range(60):
         mid = (lo + hi) / 2.0
-        zam = hesapla_gecikme_zammi(mid, vade_tarihi, odeme_tarihi, oran)
-        if mid + zam > hedef_fazla:
+        faiz = hesapla_faiz_zam(mid, vade_tarihi, odeme_tarihi, oran)
+        if mid + faiz > hedef_fazla:
             hi = mid
         else:
             lo = mid
 
     ana_para = round(lo, 2)
-    gecikme_zammi = round(hedef_fazla - ana_para, 2)
-    return ana_para, gecikme_zammi
+    faiz = round(hedef_fazla - ana_para, 2)
+    return ana_para, faiz
 
 
 def tablo_ayristir(text: str, eksik_varsayilan: bool) -> pd.DataFrame:
@@ -144,52 +145,94 @@ if st.button("Mahsup Yap", type="primary"):
             for _, r in df[df["Fark_Sayi"] > 0].sort_values("Tarih").iterrows()
         ]
 
-        detay_satirlari = []
-        fazla_idx = 0
+        islemler = []
+        ex_idx = 0
+        fa_idx = 0
+        adim = 0
 
-        for ex in eksikler:
-            while ex["Kalan"] > 0 and fazla_idx < len(fazlalar):
-                fa = fazlalar[fazla_idx]
-                if fa["Kalan"] <= 0:
-                    fazla_idx += 1
-                    continue
+        while ex_idx < len(eksikler) and fa_idx < len(fazlalar) and adim < max_adim:
+            ex = eksikler[ex_idx]
+            fa = fazlalar[fa_idx]
 
-                fazla_kullanilan = round(fa["Kalan"], 2)
+            if ex["Kalan"] <= 0.005:
+                ex_idx += 1
+                continue
+            if fa["Kalan"] <= 0.005:
+                fa_idx += 1
+                continue
 
-                if ex["Tarih"] < fa["Tarih"]:
-                    ana_para, gecikme_zammi = ters_cozum_anapara(
-                        fazla_kullanilan, ex["Tarih"], fa["Tarih"], aylik_oran
-                    )
-                    tur = "Ters Çözüm (Ana Para + Gecikme Zammı)"
-                    kaynak = f"{ANAPARA_URL} & {GECIKME_URL}"
+            adim += 1
+            ex_kalan = round(ex["Kalan"], 2)
+            fa_kalan = round(fa["Kalan"], 2)
+
+            if ex["Tarih"] < fa["Tarih"]:
+                faiz_tam = hesapla_faiz_zam(ex_kalan, ex["Tarih"], fa["Tarih"], aylik_oran)
+                toplam_ihtiyac = round(ex_kalan + faiz_tam, 2)
+
+                if toplam_ihtiyac <= fa_kalan:
+                    # Fazla ödeme, kalan eksiğin ana para + faizini karşılıyor
+                    ana_para = ex_kalan
+                    faiz = faiz_tam
+                    fazladan_dusulen = toplam_ihtiyac
+                    ex["Kalan"] = 0.0
+                    fa["Kalan"] = round(fa_kalan - toplam_ihtiyac, 2)
+                    durum = "Eksik Kapandı (Tam Karşılama)"
+                    kaynak = GECIKME_URL
+                    ex_idx += 1
+                    if fa["Kalan"] <= 0.005:
+                        fa["Kalan"] = 0.0
+                        fa_idx += 1
                 else:
-                    ana_para = fazla_kullanilan
-                    gecikme_zammi = 0.0
-                    tur = "Tarih Eşit/Sonra (Zam Yok)"
-                    kaynak = "-"
+                    # Fazla ödeme yetersiz: fazlayı sıfırlamak için ters çözüm ile ana para bul
+                    ana_para, faiz = ters_cozum_anapara(
+                        fa_kalan, ex["Tarih"], fa["Tarih"], aylik_oran
+                    )
+                    fazladan_dusulen = fa_kalan
+                    ex["Kalan"] = round(ex_kalan - ana_para, 2)
+                    fa["Kalan"] = 0.0
+                    durum = "Fazla Sıfırlandı (Ters Çözüm Ana Para)"
+                    kaynak = f"{ANAPARA_URL} & {GECIKME_URL}"
+                    fa_idx += 1
+            else:
+                # Tarih eşit veya fazla daha erken: faiz/zam yok, doğrudan mahsup
+                if ex_kalan <= fa_kalan:
+                    ana_para = ex_kalan
+                    faiz = 0.0
+                    fazladan_dusulen = ex_kalan
+                    ex["Kalan"] = 0.0
+                    fa["Kalan"] = round(fa_kalan - ex_kalan, 2)
+                    durum = "Eksik Kapandı (Zam Yok)"
+                    ex_idx += 1
+                    if fa["Kalan"] <= 0.005:
+                        fa["Kalan"] = 0.0
+                        fa_idx += 1
+                else:
+                    ana_para = fa_kalan
+                    faiz = 0.0
+                    fazladan_dusulen = fa_kalan
+                    ex["Kalan"] = round(ex_kalan - fa_kalan, 2)
+                    fa["Kalan"] = 0.0
+                    durum = "Fazla Sıfırlandı (Zam Yok)"
+                    fa_idx += 1
+                kaynak = "-"
 
-                dusulecek_eksik = ana_para if eksik_dusum_kurali == "Ana Para" else fazla_kullanilan
-                dusulecek_eksik = min(dusulecek_eksik, ex["Kalan"])
+            islemler.append({
+                "Adım": adim,
+                "Eksik GB NO": ex["GB NO"],
+                "Eksik Tarih": ex["Tarih"],
+                "Fazla GB NO": fa["GB NO"],
+                "Fazla Tarih": fa["Tarih"],
+                "Fazla Önceki": fa_kalan,
+                "Mahsup Ana Para": ana_para,
+                "Faiz / Zam": faiz,
+                "Fazladan Düşülen": fazladan_dusulen,
+                "Fazla Kalan": fa["Kalan"],
+                "Eksik Kalan": ex["Kalan"],
+                "Durum": durum,
+                "Kaynak": kaynak,
+            })
 
-                ex["Kalan"] = round(ex["Kalan"] - dusulecek_eksik, 2)
-                fa["Kalan"] = 0.0
-                fazla_idx += 1
-
-                detay_satirlari.append({
-                    "Eksik GB NO": ex["GB NO"],
-                    "Eksik Tarih": ex["Tarih"],
-                    "Fazla GB NO": fa["GB NO"],
-                    "Fazla Tarih": fa["Tarih"],
-                    "Sıfırlanan Fazla": fazla_kullanilan,
-                    "Ana Para": ana_para,
-                    "Gecikme Zammı": gecikme_zammi,
-                    "Eksikten Düşülen": round(dusulecek_eksik, 2),
-                    "Eksik Kalan": ex["Kalan"],
-                    "Tür": tur,
-                    "Kaynak": kaynak,
-                })
-
-        detay_df = pd.DataFrame(detay_satirlari)
+        islem_df = pd.DataFrame(islemler)
         ozet_df = pd.DataFrame(
             [
                 {
@@ -197,7 +240,6 @@ if st.button("Mahsup Yap", type="primary"):
                     "Tip": "Eksik",
                     "Tarih": x["Tarih"],
                     "İlk Tutar": x["Ilk_Tutar"],
-                    "Mahsup Edilen": round(x["Ilk_Tutar"] - x["Kalan"], 2),
                     "Kalan": x["Kalan"],
                 }
                 for x in eksikler
@@ -208,27 +250,26 @@ if st.button("Mahsup Yap", type="primary"):
                     "Tip": "Fazla",
                     "Tarih": x["Tarih"],
                     "İlk Tutar": x["Ilk_Tutar"],
-                    "Mahsup Edilen": round(x["Ilk_Tutar"] - x["Kalan"], 2),
                     "Kalan": x["Kalan"],
                 }
                 for x in fazlalar
             ]
         )
 
-        st.subheader("1. Mahsup Detayı (Hangi Beyannameden Ne Kadar)")
-        st.dataframe(detay_df, use_container_width=True)
+        st.subheader("Mahsup İşlemleri (Alt Alta)")
+        st.dataframe(islem_df, use_container_width=True)
 
-        st.subheader("2. Beyanname Bazlı Kalan Özeti")
+        st.subheader("Beyanname Kalan Özeti")
         st.dataframe(ozet_df, use_container_width=True)
 
         cikti = io.BytesIO()
         with pd.ExcelWriter(cikti, engine="openpyxl") as writer:
-            detay_df.to_excel(writer, sheet_name="Mahsup_Detay", index=False)
-            ozet_df.to_excel(writer, sheet_name="Ozet", index=False)
+            islem_df.to_excel(writer, sheet_name="Mahsup_Adimlari", index=False)
+            ozet_df.to_excel(writer, sheet_name="Kalan_Ozet", index=False)
         st.download_button(
             "Excel Olarak İndir (.xlsx)",
             data=cikti.getvalue(),
-            file_name="mahsup_sonuc.xlsx",
+            file_name="dinamik_mahsup.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
     except Exception as e:

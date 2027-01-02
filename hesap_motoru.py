@@ -12,7 +12,21 @@ from playwright.sync_api import sync_playwright
 GIB_URL = "https://dijital.gib.gov.tr/hesaplamalar/GecikmeZamVeFaizHesaplama"
 TARIH_TAM_PATTERN = re.compile(r"^(\d{1,2})[./](\d{1,2})[./](\d{4})$")
 
+RATE_LIMIT_IFADELERI = (
+    "servis istek limiti",
+    "istek limiti",
+    "çok fazla istek",
+    "too many requests",
+    "daha sonra deneyiniz",
+    "captcha",
+    "engell",
+)
+
 _VARSAYILAN_STATE = {"sorgu_sayisi": 0, "ref_cache": {}}
+
+
+class GibRateLimitError(RuntimeError):
+    """GİB servis istek limiti aşıldığında fırlatılır."""
 
 
 def chromium_yolu_bul():
@@ -157,6 +171,24 @@ def _formu_sifirla(page):
         time.sleep(0.35)
 
 
+def _sayfa_uyari_kontrol(page):
+    for sel in ("[role='alert']", ".MuiAlert-message", ".MuiSnackbarContent-message"):
+        try:
+            for el in page.locator(sel).all():
+                if el.is_visible():
+                    metin = " ".join((el.inner_text() or "").split()).strip()
+                    if metin:
+                        low = metin.lower()
+                        if any(k in low for k in RATE_LIMIT_IFADELERI):
+                            raise GibRateLimitError(f"GİB rate limit: {metin[:250]}")
+                        return metin[:250]
+        except GibRateLimitError:
+            raise
+        except Exception:
+            pass
+    return None
+
+
 def gib_grup_sorgu(
     page,
     tmp_dir: str,
@@ -195,9 +227,22 @@ def gib_grup_sorgu(
 
     page.wait_for_selector("#submit:enabled", timeout=15000)
     page.click("#submit")
-    page.wait_for_selector("#exportPdfButton:enabled", timeout=35000)
-    time.sleep(0.5)
 
+    deadline = time.monotonic() + 35.0
+    son_uyari = None
+    while time.monotonic() < deadline:
+        uyari = _sayfa_uyari_kontrol(page)
+        if uyari:
+            son_uyari = uyari
+        btn = page.query_selector("#exportPdfButton")
+        if btn and btn.is_visible() and btn.is_enabled():
+            break
+        time.sleep(0.4)
+    else:
+        ek = f" (Uyarı: {son_uyari})" if son_uyari else ""
+        raise RuntimeError(f"GİB sonuç butonu zamanında aktif olmadı{ek}")
+
+    time.sleep(0.5)
     stamp = int(time.time() * 1000)
     excel_yolu = os.path.join(tmp_dir, f"{etiket}_{stamp}.xlsx")
     sonuclar = []
@@ -234,8 +279,12 @@ def gib_sorgu_kurtarmali(context, page, tmp_dir, kalemler, etiket, ilk_mi=False)
                 reset_yap=not (ilk_mi and deneme == 0),
             )
             return res, page, None
+        except GibRateLimitError:
+            raise
         except Exception as e:
             son_hata = str(e)
+            if any(k in son_hata.lower() for k in RATE_LIMIT_IFADELERI):
+                raise GibRateLimitError(son_hata) from e
             try:
                 page = gib_sayfa_ac(context, page)
             except Exception as e2:
@@ -266,14 +315,18 @@ def gecikme_hesapla(*args, **kwargs):
     if len(args) == 7:
         context, page, tmp_dir, ref_state, ana_para, vade, odeme = args
         ilk_mi = ref_state["sorgu_sayisi"] == 0
-        sonuclar, page, err = gib_sorgu_kurtarmali(
-            context,
-            page,
-            tmp_dir,
-            [(ana_para, vade, odeme)],
-            f"gz_{ref_state['sorgu_sayisi']}",
-            ilk_mi=ilk_mi,
-        )
+        try:
+            sonuclar, page, err = gib_sorgu_kurtarmali(
+                context,
+                page,
+                tmp_dir,
+                [(ana_para, vade, odeme)],
+                f"gz_{ref_state['sorgu_sayisi']}",
+                ilk_mi=ilk_mi,
+            )
+        except GibRateLimitError:
+            ref_state["sorgu_sayisi"] += 1
+            raise
         ref_state["sorgu_sayisi"] += 1
         if err is not None:
             raise RuntimeError(f"GİB gecikme zammı sorgusu başarısız: {err}")
@@ -311,14 +364,18 @@ def anapara_ters_cozum(*args, **kwargs):
             ref_zam = ref_state["ref_cache"][ref_key]
         else:
             ilk_mi = ref_state["sorgu_sayisi"] == 0
-            res, page, ref_err = gib_sorgu_kurtarmali(
-                context,
-                page,
-                tmp_dir,
-                [(ref_miktar, vade, odeme)],
-                "ref",
-                ilk_mi=ilk_mi,
-            )
+            try:
+                res, page, ref_err = gib_sorgu_kurtarmali(
+                    context,
+                    page,
+                    tmp_dir,
+                    [(ref_miktar, vade, odeme)],
+                    "ref",
+                    ilk_mi=ilk_mi,
+                )
+            except GibRateLimitError:
+                ref_state["sorgu_sayisi"] += 1
+                raise
             ref_state["sorgu_sayisi"] += 1
             if ref_err is not None:
                 raise RuntimeError(f"GİB referans sorgusu başarısız: {ref_err}")
@@ -335,14 +392,18 @@ def anapara_ters_cozum(*args, **kwargs):
 
         for adim in range(1, 7):
             ilk_mi = ref_state["sorgu_sayisi"] == 0
-            res, page, err = gib_sorgu_kurtarmali(
-                context,
-                page,
-                tmp_dir,
-                [(tahmin, vade, odeme)],
-                f"ap_{adim}",
-                ilk_mi=ilk_mi,
-            )
+            try:
+                res, page, err = gib_sorgu_kurtarmali(
+                    context,
+                    page,
+                    tmp_dir,
+                    [(tahmin, vade, odeme)],
+                    f"ap_{adim}",
+                    ilk_mi=ilk_mi,
+                )
+            except GibRateLimitError:
+                ref_state["sorgu_sayisi"] += 1
+                raise
             ref_state["sorgu_sayisi"] += 1
             if err is not None:
                 continue

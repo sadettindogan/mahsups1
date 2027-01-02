@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from datetime import date, datetime
 import io
 import json
@@ -11,6 +12,8 @@ from playwright.sync_api import sync_playwright
 import hesap_motoru as _hm
 
 MAX_SATIR = 20
+CAGRI_TIMEOUT_SN = 45       # Tek GİB çağrısı için sert üst sınır
+MAX_DENEME = 2               # Toplam en fazla 2 deneme
 CHECKPOINT_DIR = os.path.join(tempfile.gettempdir(), "gb_mahsup_checkpoints")
 CHECKPOINT_PATH = os.path.join(CHECKPOINT_DIR, "son_paket.xlsx")
 
@@ -20,8 +23,8 @@ st.title("Eksik Öncelikli GB Mahsup Motoru")
 st.warning(
     "Uyarı: eksik ödeme önünde - işareti olacak şekilde, fazla ödemeye işaret olmadan girilmeli. "
     "Tutar verisi nokta (.) olmadan ondalık virgülle ve iki ondalık olacak şekilde girilmelidir. "
-    f"Tek seferde en fazla {MAX_SATIR} satır önerilir; daha uzun listelerde zorlanma olursa "
-    "kısmi Excel çıktısı alınır ve 'Devam İşlemi' ile kaldığınız yerden sürdürülür."
+    f"Tek seferde en fazla {MAX_SATIR} satır önerilir; takılma olursa beklemeyi kesip "
+    "kısmi Excel çıktısı üretir ve 'Devam İşlemi' ile kaldığınız yerden sürdürülür."
 )
 
 islem_tipi = st.radio(
@@ -114,7 +117,14 @@ def _cache_geri_yukle(obj):
     return obj
 
 
-def excel_paketi_olustur(islemler, eksikler, fazlalar, adim, ref_cache) -> bytes:
+def excel_paketi_olustur(
+    islemler,
+    eksikler,
+    fazlalar,
+    adim,
+    ref_cache,
+    duraklama_bilgisi=None,
+) -> bytes:
     islem_kolonlari = [
         "Adım",
         "Eksik GB NO",
@@ -160,6 +170,7 @@ def excel_paketi_olustur(islemler, eksikler, fazlalar, adim, ref_cache) -> bytes
         "islemler": _json_icin_temizle(islemler),
         "eksikler": [{**x, "Tarih": str(x["Tarih"])} for x in eksikler],
         "fazlalar": [{**x, "Tarih": str(x["Tarih"])} for x in fazlalar],
+        "duraklama_bilgisi": duraklama_bilgisi,
     }
     durum_df = pd.DataFrame([{"paket_json": json.dumps(paket, ensure_ascii=False)}])
 
@@ -168,10 +179,14 @@ def excel_paketi_olustur(islemler, eksikler, fazlalar, adim, ref_cache) -> bytes
         islem_df.to_excel(writer, sheet_name="Mahsup_Adimlari", index=False)
         ozet_df.to_excel(writer, sheet_name="Kalan_Ozet", index=False)
         durum_df.to_excel(writer, sheet_name="Durum_Paketi", index=False)
+        if duraklama_bilgisi:
+            pd.DataFrame([duraklama_bilgisi]).to_excel(
+                writer, sheet_name="Duraklama_Notu", index=False
+            )
     return cikti.getvalue()
 
 
-def checkpoint_kaydet(paket_bytes: bytes, adim: int) -> None:
+def checkpoint_kaydet(paket_bytes: bytes, adim: int, duraklama_bilgisi=None) -> None:
     os.makedirs(CHECKPOINT_DIR, exist_ok=True)
     tmp_path = CHECKPOINT_PATH + ".tmp"
     with open(tmp_path, "wb") as f:
@@ -179,17 +194,22 @@ def checkpoint_kaydet(paket_bytes: bytes, adim: int) -> None:
     os.replace(tmp_path, CHECKPOINT_PATH)
     st.session_state["son_paket"] = paket_bytes
     st.session_state["son_adim"] = adim
+    st.session_state["duraklama_bilgisi"] = duraklama_bilgisi
 
 
 def son_paketi_getir():
     if "son_paket" in st.session_state:
-        return st.session_state["son_paket"], st.session_state.get("son_adim", 0)
+        return (
+            st.session_state["son_paket"],
+            st.session_state.get("son_adim", 0),
+            st.session_state.get("duraklama_bilgisi"),
+        )
     if os.path.exists(CHECKPOINT_PATH):
         with open(CHECKPOINT_PATH, "rb") as f:
             data = f.read()
         st.session_state["son_paket"] = data
-        return data, st.session_state.get("son_adim", 0)
-    return None, 0
+        return data, st.session_state.get("son_adim", 0), st.session_state.get("duraklama_bilgisi")
+    return None, 0, None
 
 
 def excel_paketi_yukle(uploaded_file):
@@ -214,24 +234,42 @@ def excel_paketi_yukle(uploaded_file):
         fazlalar,
         int(paket.get("adim", 0)),
         ref_cache,
+        paket.get("duraklama_bilgisi"),
     )
 
 
-def gib_cagrisi_guvenli(fn, context, page, *args, deneme=3, bekleme=4.0):
+def gib_cagrisi_sert_timeout(fn, context, page, args, timeout_sn=CAGRI_TIMEOUT_SN, deneme=MAX_DENEME):
+    """Asılı kalan GİB çağrısında beklemeyi keser; sayfa bozulursa yeniler."""
     son_hata = None
     for deneme_no in range(1, deneme + 1):
+        pool = ThreadPoolExecutor(max_workers=1)
+        future = pool.submit(fn, context, page, *args)
         try:
-            return fn(context, page, *args)
-        except Exception as e:
-            son_hata = e
-            if deneme_no == deneme:
-                break
-            time.sleep(bekleme * deneme_no)
+            sonuc = future.result(timeout=timeout_sn)
+            pool.shutdown(wait=False)
+            return sonuc
+        except FuturesTimeoutError:
+            son_hata = TimeoutError(
+                f"GİB çağrısı {timeout_sn} sn içinde yanıt vermedi (deneme {deneme_no}/{deneme})."
+            )
+            pool.shutdown(wait=False, cancel_futures=True)
             try:
                 page.close()
             except Exception:
                 pass
-            page = _hm.gib_sayfa_ac(context)
+            if deneme_no < deneme:
+                time.sleep(1.5)
+                page = _hm.gib_sayfa_ac(context)
+        except Exception as e:
+            son_hata = e
+            pool.shutdown(wait=False, cancel_futures=True)
+            if deneme_no < deneme:
+                time.sleep(1.5)
+                try:
+                    page.close()
+                except Exception:
+                    pass
+                page = _hm.gib_sayfa_ac(context)
     raise son_hata
 
 
@@ -265,17 +303,14 @@ if st.button(buton_etiketi, type="primary"):
     fazlalar = []
     adim = 0
     ref_state = {"sorgu_sayisi": 0, "ref_cache": {}}
+    duraklama_bilgisi = None
+    aktif_baglam = {}
     durum_kutusu = st.empty()
+    st.session_state["mahsup_tamamlandi"] = False
 
     try:
         if islem_tipi == "İlk İşlem":
             df = tablo_ayristir(raw_text)
-            if len(df) > MAX_SATIR:
-                st.info(
-                    f"Tabloda {len(df)} satır var (önerilen sınır: {MAX_SATIR}). "
-                    "Olası kesintide kısmi Excel çıktısı üretilecektir."
-                )
-
             eksikler = [
                 {
                     "TS": r["TS"],
@@ -299,13 +334,12 @@ if st.button(buton_etiketi, type="primary"):
         else:
             if yuklenen_dosya is None:
                 raise ValueError("Devam işlemi için bir .xlsx dosyası yüklemelisiniz.")
-            islemler, eksikler, fazlalar, adim, ref_cache = excel_paketi_yukle(yuklenen_dosya)
+            islemler, eksikler, fazlalar, adim, ref_cache, _ = excel_paketi_yukle(yuklenen_dosya)
             ref_state["ref_cache"] = ref_cache
 
-        if not eksikler:
-            st.warning("Listede mahsup edilecek 'Eksik' (-) satır bulunamadı.")
-        elif not fazlalar:
-            st.warning("Listede mahsup yapacak 'Fazla' (işaretsiz pozitif) satır bulunamadı.")
+        # Başlangıçta bile en azından 0-adım paket hazır olsun
+        paket_ilk = excel_paketi_olustur(islemler, eksikler, fazlalar, adim, ref_state["ref_cache"])
+        checkpoint_kaydet(paket_ilk, adim)
 
         tmp_dir = tempfile.mkdtemp()
         ex_idx = next((i for i, x in enumerate(eksikler) if x["Kalan"] > 0.005), len(eksikler))
@@ -352,11 +386,22 @@ if st.button(buton_etiketi, type="primary"):
                             pass
                         page = _hm.gib_sayfa_ac(context)
 
-                    adim += 1
+                    siradaki_adim = adim + 1
                     ex_kalan = round(ex["Kalan"], 2)
                     fa_kalan = round(fa["Kalan"], 2)
                     fa_tarih = fa["Tarih"]
                     ex_tarih = ex["Tarih"]
+
+                    aktif_baglam = {
+                        "basarisiz_adim": siradaki_adim,
+                        "son_tamamlanan_adim": adim,
+                        "eksik_gb": ex["GB NO"],
+                        "eksik_tarih": str(ex_tarih),
+                        "eksik_kalan": ex_kalan,
+                        "fazla_gb": fa["GB NO"],
+                        "fazla_tarih": str(fa_tarih),
+                        "fazla_kalan": fa_kalan,
+                    }
 
                     if fa_tarih <= ex_tarih:
                         mahsup_tutar = round(min(ex_kalan, fa_kalan), 2)
@@ -382,18 +427,15 @@ if st.button(buton_etiketi, type="primary"):
                             durum = "Fazla Sıfırlandı — Eksik Devam Ediyor (GİB Sorgusu Yok)"
                             fa_idx += 1
                     else:
+                        aktif_baglam["asama"] = "gecikme_hesapla"
                         durum_kutusu.info(
-                            f"🔄 Adım {adim}: {ex['GB NO']} ({ex_kalan:.2f} TL) için GİB gecikme zammı sorgulanıyor..."
+                            f"🔄 Adım {siradaki_adim}: {ex['GB NO']} ({ex_kalan:.2f} TL) için GİB sorgulanıyor (max {CAGRI_TIMEOUT_SN} sn)..."
                         )
-                        faiz_tam, page = gib_cagrisi_guvenli(
+                        faiz_tam, page = gib_cagrisi_sert_timeout(
                             _hm.gecikme_hesapla,
                             context,
                             page,
-                            tmp_dir,
-                            ref_state,
-                            ex_kalan,
-                            ex_tarih,
-                            fa_tarih,
+                            (tmp_dir, ref_state, ex_kalan, ex_tarih, fa_tarih),
                         )
                         toplam_ihtiyac = round(ex_kalan + faiz_tam, 2)
 
@@ -406,18 +448,15 @@ if st.button(buton_etiketi, type="primary"):
                             durum = "Eksik Sıfırlandı (Tam Karşılama)"
                             ex_idx += 1
                         else:
+                            aktif_baglam["asama"] = "anapara_ters_cozum"
                             durum_kutusu.info(
-                                f"🔄 Adım {adim}: Fazla yetersiz ({fa_kalan:.2f} TL). Ters çözüm ile ana para bulunuyor..."
+                                f"🔄 Adım {siradaki_adim}: Ters çözüm ile ana para bulunuyor (max {CAGRI_TIMEOUT_SN} sn)..."
                             )
-                            ana_para, faiz, page = gib_cagrisi_guvenli(
+                            ana_para, faiz, page = gib_cagrisi_sert_timeout(
                                 _hm.anapara_ters_cozum,
                                 context,
                                 page,
-                                tmp_dir,
-                                ref_state,
-                                fa_kalan,
-                                ex_tarih,
-                                fa_tarih,
+                                (tmp_dir, ref_state, fa_kalan, ex_tarih, fa_tarih),
                             )
                             fazladan_dusulen = fa_kalan
                             ex["Kalan"] = round(max(ex_kalan - ana_para, 0.0), 2)
@@ -425,6 +464,7 @@ if st.button(buton_etiketi, type="primary"):
                             durum = "Fazla Sıfırlandı (Eksik Devam Ediyor)"
                             fa_idx += 1
 
+                    adim = siradaki_adim
                     islemler.append({
                         "Adım": adim,
                         "Eksik GB NO": ex["GB NO"],
@@ -443,49 +483,24 @@ if st.button(buton_etiketi, type="primary"):
                     paket_anlik = excel_paketi_olustur(
                         islemler, eksikler, fazlalar, adim, ref_state["ref_cache"]
                     )
-                    checkpoint_kaydet(paket_anlik, adim)
+                    checkpoint_kaydet(paket_anlik, adim, None)
             finally:
-                browser.close()
+                try:
+                    browser.close()
+                except Exception:
+                    pass
 
         durum_kutusu.success(
             f"✅ Mahsup tamamlandı (Toplam {adim} adım, {ref_state['sorgu_sayisi']} yeni GİB sorgusu)."
         )
-
         paket_bytes = excel_paketi_olustur(
             islemler, eksikler, fazlalar, adim, ref_state["ref_cache"]
         )
-        checkpoint_kaydet(paket_bytes, adim)
+        checkpoint_kaydet(paket_bytes, adim, None)
         st.session_state["mahsup_tamamlandi"] = True
 
-        islem_df = pd.DataFrame(islemler)
-        ozet_df = pd.DataFrame(
-            [
-                {
-                    "GB NO": x["GB NO"],
-                    "Tip": "Eksik",
-                    "Tarih": x["Tarih"],
-                    "İlk Tutar": x["Ilk_Tutar"],
-                    "Kalan": x["Kalan"],
-                }
-                for x in eksikler
-            ]
-            + [
-                {
-                    "GB NO": x["GB NO"],
-                    "Tip": "Fazla",
-                    "Tarih": x["Tarih"],
-                    "İlk Tutar": x["Ilk_Tutar"],
-                    "Kalan": x["Kalan"],
-                }
-                for x in fazlalar
-            ]
-        )
-
         st.subheader("Mahsup İşlemleri (Alt Alta)")
-        st.dataframe(islem_df, use_container_width=True)
-
-        st.subheader("Beyanname Kalan Özeti")
-        st.dataframe(ozet_df, use_container_width=True)
+        st.dataframe(pd.DataFrame(islemler), use_container_width=True)
 
         st.download_button(
             "Excel Olarak İndir (.xlsx)",
@@ -493,20 +508,40 @@ if st.button(buton_etiketi, type="primary"):
             file_name="eksik_oncelikli_mahsup.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
-    except Exception as e:
-        st.session_state["son_hata"] = f"Hata (Adım {adim}): {e}"
-        st.error(st.session_state["son_hata"])
 
-yedek_paket, yedek_adim = son_paketi_getir()
+    except Exception as e:
+        duraklama_bilgisi = {
+            **aktif_baglam,
+            "hata": str(e),
+            "zaman": datetime.now().isoformat(timespec="seconds"),
+        }
+        paket_kismi = excel_paketi_olustur(
+            islemler,
+            eksikler,
+            fazlalar,
+            adim,
+            ref_state["ref_cache"],
+            duraklama_bilgisi=duraklama_bilgisi,
+        )
+        checkpoint_kaydet(paket_kismi, adim, duraklama_bilgisi)
+        st.error(
+            f"Adım {aktif_baglam.get('basarisiz_adim', adim + 1)} başarısız oldu, bekleme kesildi. "
+            f"Son sağlam adım: {adim}. Sebep: {e}"
+        )
+
+yedek_paket, yedek_adim, yedek_not = son_paketi_getir()
 if yedek_paket and not st.session_state.get("mahsup_tamamlandi", False):
-    st.warning(
-        f"Kaydedilmiş kısmi ilerleme bulundu (Adım {yedek_adim}). "
-        "İndirip 'Devam İşlemi' ile kaldığınız yerden sürdürebilirsiniz."
-    )
+    if yedek_not:
+        st.warning(
+            f"Başaramadığı yer: Adım {yedek_not.get('basarisiz_adim')} "
+            f"({yedek_not.get('asama', 'GİB')}, Eksik: {yedek_not.get('eksik_gb')} / "
+            f"Fazla: {yedek_not.get('fazla_gb')}). "
+            f"Hemen devam edilebilecek paket Adım {yedek_adim}'de hazır."
+        )
     st.download_button(
-        "Kısmi Devam Dosyasını İndir (.xlsx)",
+        f"Kaldığı Yerden Devam Dosyasını İndir (Adım {yedek_adim}.xlsx)",
         data=yedek_paket,
-        file_name=f"kismi_mahsup_adim_{yedek_adim}.xlsx",
+        file_name=f"devam_adim_{yedek_adim}.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        key="kalici_kismi_indirme_butonu",
+        key="hemen_devam_indir",
     )

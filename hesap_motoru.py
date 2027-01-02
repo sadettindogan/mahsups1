@@ -263,7 +263,6 @@ def _playwright_baslat():
 
 
 def gecikme_hesapla(*args, **kwargs):
-    # Yeni imza: (context, page, tmp_dir, ref_state, ana_para, vade, odeme)
     if len(args) == 7:
         context, page, tmp_dir, ref_state, ana_para, vade, odeme = args
         ilk_mi = ref_state["sorgu_sayisi"] == 0
@@ -280,7 +279,6 @@ def gecikme_hesapla(*args, **kwargs):
             raise RuntimeError(f"GİB gecikme zammı sorgusu başarısız: {err}")
         return round(sonuclar[0], 2), page
 
-    # Eski/kısa imza: (ana_para, vade, odeme)
     if len(args) == 3:
         ana_para, vade, odeme = args
         tmp_dir = tempfile.mkdtemp()
@@ -301,7 +299,6 @@ def gecikme_hesapla(*args, **kwargs):
 
 
 def anapara_ters_cozum(*args, **kwargs):
-    # Yeni imza: (context, page, tmp_dir, ref_state, hedef_toplam, vade, odeme[, max_eksik])
     if len(args) in (7, 8):
         context, page, tmp_dir, ref_state, hedef_toplam, vade, odeme = args[:7]
         max_eksik = args[7] if len(args) == 8 else float(kwargs.get("max_eksik", 1.0))
@@ -310,4 +307,79 @@ def anapara_ters_cozum(*args, **kwargs):
         ref_key = (vade_s, odeme_s)
         ref_miktar = 1000.0
 
-        if ref_key in ref_
+        if ref_key in ref_state["ref_cache"]:
+            ref_zam = ref_state["ref_cache"][ref_key]
+        else:
+            ilk_mi = ref_state["sorgu_sayisi"] == 0
+            res, page, ref_err = gib_sorgu_kurtarmali(
+                context,
+                page,
+                tmp_dir,
+                [(ref_miktar, vade, odeme)],
+                "ref",
+                ilk_mi=ilk_mi,
+            )
+            ref_state["sorgu_sayisi"] += 1
+            if ref_err is not None:
+                raise RuntimeError(f"GİB referans sorgusu başarısız: {ref_err}")
+            ref_zam = res[0]
+            ref_state["ref_cache"][ref_key] = ref_zam
+
+        ref_toplam = ref_miktar + ref_zam
+        if ref_toplam <= 0:
+            return round(hedef_toplam, 2), 0.0, page
+
+        tahmin = math.floor(((hedef_toplam * ref_miktar) / ref_toplam) * 100) / 100
+        alt_sinir = hedef_toplam - max_eksik
+        en_iyi = None
+
+        for adim in range(1, 7):
+            ilk_mi = ref_state["sorgu_sayisi"] == 0
+            res, page, err = gib_sorgu_kurtarmali(
+                context,
+                page,
+                tmp_dir,
+                [(tahmin, vade, odeme)],
+                f"ap_{adim}",
+                ilk_mi=ilk_mi,
+            )
+            ref_state["sorgu_sayisi"] += 1
+            if err is not None:
+                continue
+
+            zam = res[0]
+            toplam = round(tahmin + zam, 2)
+            if toplam <= hedef_toplam and (en_iyi is None or toplam > en_iyi[2]):
+                en_iyi = (tahmin, zam, toplam)
+            if alt_sinir <= toplam <= hedef_toplam:
+                en_iyi = (tahmin, zam, toplam)
+                break
+
+            fark = hedef_toplam - toplam
+            duzeltme = (fark / ref_toplam) * ref_miktar
+            if abs(duzeltme) < 0.01:
+                duzeltme = -0.01 if toplam > hedef_toplam else 0.01
+            tahmin = max(0.0, round(tahmin + duzeltme, 2))
+
+        if en_iyi is None:
+            return round(tahmin, 2), 0.0, page
+        return round(en_iyi[0], 2), round(en_iyi[1], 2), page
+
+    if len(args) in (3, 4):
+        hedef_toplam, vade, odeme = args[:3]
+        max_eksik = args[3] if len(args) == 4 else float(kwargs.get("max_eksik", 1.0))
+        tmp_dir = tempfile.mkdtemp()
+        p, browser, context, page = _playwright_baslat()
+        try:
+            ana_para, zam, _ = anapara_ters_cozum(
+                context, page, tmp_dir, _VARSAYILAN_STATE, hedef_toplam, vade, odeme, max_eksik
+            )
+            return ana_para, zam
+        finally:
+            try:
+                browser.close()
+                p.stop()
+            except Exception:
+                pass
+
+    raise TypeError("anapara_ters_cozum beklenen argümanlarla çağrılmadı.")

@@ -9,29 +9,12 @@ st.title("Eksik Öncelikli GB Mahsup Motoru")
 GECIKME_URL = "https://gecikme1.streamlit.app/"
 ANAPARA_URL = "https://anapara.streamlit.app/"
 
-with st.expander("Hesaplama Ayarları", expanded=True):
-    col1, col2, col3 = st.columns(3)
-    varsayilan_yon = col1.radio(
-        "İşaretsiz 'Fark' sütunu",
-        ["Eksik (-)", "Fazla (+)"],
-        help="Kopyala-yapıştırda renk bilgisi gelmezse yönü seçin.",
-    )
-    aylik_oran = col2.number_input(
-        "Varsayılan aylık oran (yer tutucu)",
-        min_value=0.0,
-        max_value=1.0,
-        value=0.045,
-        step=0.005,
-        format="%.4f",
-        help="Gerçek hesap modülünü bağlayana kadar kullanılır.",
-    )
-    max_adim = col3.number_input(
-        "Güvenlik adım limiti",
-        min_value=10,
-        max_value=10000,
-        value=1000,
-        step=50,
-    )
+varsayilan_yon = st.radio(
+    "İşaretsiz 'Fark' sütunu",
+    ["Eksik (-)", "Fazla (+)"],
+    horizontal=True,
+    help="Kopyala-yapıştırda renk bilgisi gelmezse yönü seçin.",
+)
 
 varsayilan_metin = (
     "51\t25341300EX00098381\t6.02.2025\t-5003,29\n"
@@ -70,39 +53,24 @@ def parse_tr_date(val) -> date:
     raise ValueError(f"Tarih okunamadı: {val}")
 
 
-def hesapla_faiz_zam(ana_para: float, vade_tarihi: date, odeme_tarihi: date, oran: float) -> float:
+def gecikme_hesapla_dis(ana_para: float, vade_tarihi: date, odeme_tarihi: date) -> float:
     """
-    Gerçek kullanımda gecikme1.streamlit.app hesap motoru ile değiştirin.
+    gecikme1.streamlit.app üzerindeki hesap motoruna bağlanacak adaptör.
+    Dış servis çağrısı/önbellek bağlanana kadar None döndürür.
     """
-    gun = max((odeme_tarihi - vade_tarihi).days, 0)
-    if gun == 0 or ana_para <= 0:
-        return 0.0
-    return round(ana_para * oran * (gun / 30.0), 2)
+    raise NotImplementedError(
+        f"Gecikme zammı servisi bağlı değil ({GECIKME_URL})."
+    )
 
 
-def ters_cozum_anapara(
-    hedef_fazla: float, vade_tarihi: date, odeme_tarihi: date, oran: float
-) -> tuple[float, float]:
+def anapara_ters_cozum_dis(hedef_fazla: float, vade_tarihi: date, odeme_tarihi: date) -> tuple[float, float]:
     """
-    ana_para + faiz(ana_para) <= hedef_fazla olacak en yüksek ana_para'yı bulur.
-    Gerçek kullanımda anapara.streamlit.app ters çözüm fonksiyonu ile değiştirilebilir.
+    anapara.streamlit.app üzerindeki ters çözüm motoruna bağlanacak adaptör.
+    Döndürür: (ana_para, gecikme_zammi)
     """
-    gun = max((odeme_tarihi - vade_tarihi).days, 0)
-    if gun == 0 or hedef_fazla <= 0:
-        return round(hedef_fazla, 2), 0.0
-
-    lo, hi = 0.0, hedef_fazla
-    for _ in range(60):
-        mid = (lo + hi) / 2.0
-        faiz = hesapla_faiz_zam(mid, vade_tarihi, odeme_tarihi, oran)
-        if mid + faiz > hedef_fazla:
-            hi = mid
-        else:
-            lo = mid
-
-    ana_para = round(lo, 2)
-    faiz = round(hedef_fazla - ana_para, 2)
-    return ana_para, faiz
+    raise NotImplementedError(
+        f"Ana para servisi bağlı değil ({ANAPARA_URL})."
+    )
 
 
 def tablo_ayristir(text: str, eksik_varsayilan: bool) -> pd.DataFrame:
@@ -150,8 +118,7 @@ if st.button("Mahsup Yap", type="primary"):
         fa_idx = 0
         adim = 0
 
-        # Dış döngü eksik (öncelik: eksiği sıfırlamak)
-        while ex_idx < len(eksikler) and adim < max_adim:
+        while ex_idx < len(eksikler):
             ex = eksikler[ex_idx]
             if ex["Kalan"] <= 0.005:
                 ex["Kalan"] = 0.0
@@ -172,11 +139,10 @@ if st.button("Mahsup Yap", type="primary"):
             fa_kalan = round(fa["Kalan"], 2)
 
             if ex["Tarih"] < fa["Tarih"]:
-                faiz_tam = hesapla_faiz_zam(ex_kalan, ex["Tarih"], fa["Tarih"], aylik_oran)
+                faiz_tam = round(float(gecikme_hesapla_dis(ex_kalan, ex["Tarih"], fa["Tarih"])), 2)
                 toplam_ihtiyac = round(ex_kalan + faiz_tam, 2)
 
                 if toplam_ihtiyac <= fa_kalan:
-                    # 1. Öncelik: Eksiği tamamen sıfırla
                     ana_para = ex_kalan
                     faiz = faiz_tam
                     fazladan_dusulen = toplam_ihtiyac
@@ -186,10 +152,9 @@ if st.button("Mahsup Yap", type="primary"):
                     kaynak = GECIKME_URL
                     ex_idx += 1
                 else:
-                    # Fazla yetmedi: Fazlayı sıfırla, ters çözüm ana para ile eksiği azalt, aynı eksikle devam et
-                    ana_para, faiz = ters_cozum_anapara(
-                        fa_kalan, ex["Tarih"], fa["Tarih"], aylik_oran
-                    )
+                    ana_para, faiz = anapara_ters_cozum_dis(fa_kalan, ex["Tarih"], fa["Tarih"])
+                    ana_para = round(float(ana_para), 2)
+                    faiz = round(float(faiz), 2)
                     fazladan_dusulen = fa_kalan
                     ex["Kalan"] = round(max(ex_kalan - ana_para, 0.0), 2)
                     fa["Kalan"] = 0.0

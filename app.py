@@ -3,8 +3,8 @@ import io
 import pandas as pd
 import streamlit as st
 
-st.set_page_config(page_title="Dinamik Mahsup Motoru", layout="wide")
-st.title("Dinamik GB Mahsup Motoru (Adım Adım Ters Çözüm)")
+st.set_page_config(page_title="Eksik Öncelikli Mahsup Motoru", layout="wide")
+st.title("Eksik Öncelikli GB Mahsup Motoru")
 
 GECIKME_URL = "https://gecikme1.streamlit.app/"
 ANAPARA_URL = "https://anapara.streamlit.app/"
@@ -150,14 +150,20 @@ if st.button("Mahsup Yap", type="primary"):
         fa_idx = 0
         adim = 0
 
-        while ex_idx < len(eksikler) and fa_idx < len(fazlalar) and adim < max_adim:
+        # Dış döngü eksik (öncelik: eksiği sıfırlamak)
+        while ex_idx < len(eksikler) and adim < max_adim:
             ex = eksikler[ex_idx]
-            fa = fazlalar[fa_idx]
-
             if ex["Kalan"] <= 0.005:
+                ex["Kalan"] = 0.0
                 ex_idx += 1
                 continue
+
+            if fa_idx >= len(fazlalar):
+                break
+
+            fa = fazlalar[fa_idx]
             if fa["Kalan"] <= 0.005:
+                fa["Kalan"] = 0.0
                 fa_idx += 1
                 continue
 
@@ -170,49 +176,42 @@ if st.button("Mahsup Yap", type="primary"):
                 toplam_ihtiyac = round(ex_kalan + faiz_tam, 2)
 
                 if toplam_ihtiyac <= fa_kalan:
-                    # Fazla ödeme, kalan eksiğin ana para + faizini karşılıyor
+                    # 1. Öncelik: Eksiği tamamen sıfırla
                     ana_para = ex_kalan
                     faiz = faiz_tam
                     fazladan_dusulen = toplam_ihtiyac
                     ex["Kalan"] = 0.0
                     fa["Kalan"] = round(fa_kalan - toplam_ihtiyac, 2)
-                    durum = "Eksik Kapandı (Tam Karşılama)"
+                    durum = "Eksik Sıfırlandı (Tam Karşılama)"
                     kaynak = GECIKME_URL
                     ex_idx += 1
-                    if fa["Kalan"] <= 0.005:
-                        fa["Kalan"] = 0.0
-                        fa_idx += 1
                 else:
-                    # Fazla ödeme yetersiz: fazlayı sıfırlamak için ters çözüm ile ana para bul
+                    # Fazla yetmedi: Fazlayı sıfırla, ters çözüm ana para ile eksiği azalt, aynı eksikle devam et
                     ana_para, faiz = ters_cozum_anapara(
                         fa_kalan, ex["Tarih"], fa["Tarih"], aylik_oran
                     )
                     fazladan_dusulen = fa_kalan
-                    ex["Kalan"] = round(ex_kalan - ana_para, 2)
+                    ex["Kalan"] = round(max(ex_kalan - ana_para, 0.0), 2)
                     fa["Kalan"] = 0.0
-                    durum = "Fazla Sıfırlandı (Ters Çözüm Ana Para)"
+                    durum = "Fazla Sıfırlandı (Eksik Devam Ediyor)"
                     kaynak = f"{ANAPARA_URL} & {GECIKME_URL}"
                     fa_idx += 1
             else:
-                # Tarih eşit veya fazla daha erken: faiz/zam yok, doğrudan mahsup
                 if ex_kalan <= fa_kalan:
                     ana_para = ex_kalan
                     faiz = 0.0
                     fazladan_dusulen = ex_kalan
                     ex["Kalan"] = 0.0
                     fa["Kalan"] = round(fa_kalan - ex_kalan, 2)
-                    durum = "Eksik Kapandı (Zam Yok)"
+                    durum = "Eksik Sıfırlandı (Zam Yok)"
                     ex_idx += 1
-                    if fa["Kalan"] <= 0.005:
-                        fa["Kalan"] = 0.0
-                        fa_idx += 1
                 else:
                     ana_para = fa_kalan
                     faiz = 0.0
                     fazladan_dusulen = fa_kalan
                     ex["Kalan"] = round(ex_kalan - fa_kalan, 2)
                     fa["Kalan"] = 0.0
-                    durum = "Fazla Sıfırlandı (Zam Yok)"
+                    durum = "Fazla Sıfırlandı (Eksik Devam Ediyor, Zam Yok)"
                     fa_idx += 1
                 kaynak = "-"
 
@@ -222,12 +221,13 @@ if st.button("Mahsup Yap", type="primary"):
                 "Eksik Tarih": ex["Tarih"],
                 "Fazla GB NO": fa["GB NO"],
                 "Fazla Tarih": fa["Tarih"],
+                "Eksik Önceki": ex_kalan,
                 "Fazla Önceki": fa_kalan,
                 "Mahsup Ana Para": ana_para,
                 "Faiz / Zam": faiz,
                 "Fazladan Düşülen": fazladan_dusulen,
-                "Fazla Kalan": fa["Kalan"],
                 "Eksik Kalan": ex["Kalan"],
+                "Fazla Kalan": fa["Kalan"],
                 "Durum": durum,
                 "Kaynak": kaynak,
             })
@@ -269,7 +269,7 @@ if st.button("Mahsup Yap", type="primary"):
         st.download_button(
             "Excel Olarak İndir (.xlsx)",
             data=cikti.getvalue(),
-            file_name="dinamik_mahsup.xlsx",
+            file_name="eksik_oncelikli_mahsup.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
     except Exception as e:

@@ -2,9 +2,9 @@ from datetime import date, datetime
 import io
 import json
 import os
-import signal
 import tempfile
 import time
+import traceback
 import pandas as pd
 import streamlit as st
 from playwright.sync_api import sync_playwright
@@ -272,10 +272,6 @@ def excel_paketi_yukle(uploaded_file):
     )
 
 
-def _alarm_handler(signum, frame):
-    raise TimeoutError("GİB çağrısı üst süre sınırını aştı.")
-
-
 def gib_cagrisi_guvenli(
     fn,
     context,
@@ -284,21 +280,17 @@ def gib_cagrisi_guvenli(
     timeout_sn,
     deneme=MAX_DENEME,
 ):
-    """Ana thread'de (greenlet uyumlu) zaman aşımı ve sayfa yenilemeli çağrı."""
-    has_alarm = hasattr(signal, "SIGALRM")
+    """Sinyal ve thread geçişi kullanmadan zaman aşımı ve sayfa yenilemeli GİB çağrısı."""
     son_hata = None
+    timeout_ms = int(timeout_sn * 1000)
 
     for deneme_no in range(1, deneme + 1):
         try:
-            context.set_default_timeout(timeout_sn * 1000)
-            page.set_default_timeout(timeout_sn * 1000)
+            context.set_default_timeout(timeout_ms)
+            page.set_default_timeout(timeout_ms)
         except Exception:
             pass
 
-        old_handler = None
-        if has_alarm:
-            old_handler = signal.signal(signal.SIGALRM, _alarm_handler)
-            signal.alarm(int(timeout_sn))
         try:
             return fn(context, page, *args)
         except Exception as e:
@@ -310,12 +302,8 @@ def gib_cagrisi_guvenli(
                 except Exception:
                     pass
                 page = _hm.gib_sayfa_ac(context)
-        finally:
-            if has_alarm:
-                signal.alarm(0)
-                signal.signal(signal.SIGALRM, old_handler)
 
-    raise son_hata
+    raise RuntimeError(f"{type(son_hata).__name__}: {son_hata}") from son_hata
 
 
 yuklenen_dosya = None
@@ -584,9 +572,11 @@ if st.button(buton_etiketi, type="primary"):
         )
 
     except Exception as e:
+        tb_text = traceback.format_exc()
         duraklama_bilgisi = {
             **aktif_baglam,
             "hata": str(e),
+            "traceback": tb_text[-1500:],
             "zaman": datetime.now().isoformat(timespec="seconds"),
         }
         paket_kismi = excel_paketi_olustur(
@@ -602,6 +592,8 @@ if st.button(buton_etiketi, type="primary"):
             f"Adım {aktif_baglam.get('basarisiz_adim', adim + 1)} başarısız oldu, bekleme kesildi. "
             f"Son sağlam adım: {adim}. Sebep: {e}"
         )
+        with st.expander("Hata Detayı (Traceback)"):
+            st.code(tb_text, language="text")
 
 yedek_paket, yedek_adim, yedek_not = son_paketi_getir()
 if yedek_paket and not st.session_state.get("mahsup_tamamlandi", False):

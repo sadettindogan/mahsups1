@@ -11,6 +11,7 @@ from playwright.sync_api import sync_playwright
 
 GIB_URL = "https://dijital.gib.gov.tr/hesaplamalar/GecikmeZamVeFaizHesaplama"
 TARIH_TAM_PATTERN = re.compile(r"^(\d{1,2})[./](\d{1,2})[./](\d{4})$")
+PDF_BUTTON_TIMEOUT_MS = int(os.environ.get("GIB_PDF_TIMEOUT_MS", "20000"))
 
 _VARSAYILAN_STATE = {"sorgu_sayisi": 0, "ref_cache": {}}
 
@@ -95,14 +96,14 @@ def gib_sayfa_ac(context, eski_page=None):
         except Exception:
             pass
     page = context.new_page()
-    page.set_default_timeout(25000)
-    page.goto(GIB_URL, wait_until="domcontentloaded", timeout=40000)
+    page.set_default_timeout(20000)
+    page.goto(GIB_URL, wait_until="domcontentloaded", timeout=30000)
     try:
-        page.wait_for_load_state("networkidle", timeout=20000)
+        page.wait_for_load_state("networkidle", timeout=12000)
     except Exception:
         pass
-    page.wait_for_selector("#odenecekMiktar1", state="visible", timeout=25000)
-    time.sleep(0.5)
+    page.wait_for_selector("#odenecekMiktar1", state="visible", timeout=20000)
+    time.sleep(0.4)
     return page
 
 
@@ -157,6 +158,64 @@ def _formu_sifirla(page):
         time.sleep(0.35)
 
 
+def _sayfa_uyari_kontrol(page):
+    seciciler = [
+        "[role='alert']",
+        ".MuiAlert-message",
+        ".MuiSnackbarContent-message",
+        ".ant-message-notice-content",
+    ]
+    for sel in seciciler:
+        try:
+            el = page.query_selector(sel)
+            if el and el.is_visible():
+                metin = (el.inner_text() or "").strip()
+                if metin:
+                    return metin[:300]
+        except Exception:
+            pass
+    return None
+
+
+def _hata_kaniti_kaydet(page, tmp_dir: str, etiket: str):
+    try:
+        os.makedirs(tmp_dir, exist_ok=True)
+        stamp = int(time.time() * 1000)
+        png_path = os.path.join(tmp_dir, f"hata_{etiket}_{stamp}.png")
+        html_path = os.path.join(tmp_dir, f"hata_{etiket}_{stamp}.html")
+        page.screenshot(path=png_path, full_page=True)
+        with open(html_path, "w", encoding="utf-8") as f:
+            f.write(page.content())
+    except Exception:
+        pass
+
+
+def _pdf_butonunu_bekle(page, timeout_ms: int = PDF_BUTTON_TIMEOUT_MS):
+    deadline = time.monotonic() + (timeout_ms / 1000.0)
+    son_uyari = None
+    while time.monotonic() < deadline:
+        uyari = _sayfa_uyari_kontrol(page)
+        if uyari:
+            son_uyari = uyari
+            if any(
+                k in uyari.lower()
+                for k in ("hata", "bulunamadı", "geçersiz", "oturum", "captcha", "engell")
+            ):
+                raise RuntimeError(f"GİB sayfa uyarısı: {uyari}")
+        btn = page.query_selector("#exportPdfButton")
+        if btn:
+            try:
+                if btn.is_visible() and btn.is_enabled():
+                    return
+            except Exception:
+                pass
+        time.sleep(0.4)
+    ek_not = f" (Son uyarı: {son_uyari})" if son_uyari else ""
+    raise RuntimeError(
+        f"Timeout {timeout_ms}ms exceeded waiting for #exportPdfButton:enabled{ek_not}"
+    )
+
+
 def gib_grup_sorgu(
     page,
     tmp_dir: str,
@@ -195,15 +254,20 @@ def gib_grup_sorgu(
 
     page.wait_for_selector("#submit:enabled", timeout=15000)
     page.click("#submit")
-    page.wait_for_selector("#exportPdfButton:enabled", timeout=35000)
-    time.sleep(0.5)
 
+    try:
+        _pdf_butonunu_bekle(page, PDF_BUTTON_TIMEOUT_MS)
+    except Exception:
+        _hata_kaniti_kaydet(page, tmp_dir, etiket)
+        raise
+
+    time.sleep(0.4)
     stamp = int(time.time() * 1000)
     excel_yolu = os.path.join(tmp_dir, f"{etiket}_{stamp}.xlsx")
     sonuclar = []
 
     try:
-        with page.expect_download(timeout=60000) as xl_info:
+        with page.expect_download(timeout=45000) as xl_info:
             page.get_by_text("Excel'e Aktar").click()
         xl_info.value.save_as(excel_yolu)
 
@@ -218,7 +282,7 @@ def gib_grup_sorgu(
             except Exception:
                 pass
 
-    time.sleep(0.4)
+    time.sleep(0.3)
     return sonuclar
 
 
@@ -236,10 +300,13 @@ def gib_sorgu_kurtarmali(context, page, tmp_dir, kalemler, etiket, ilk_mi=False)
             return res, page, None
         except Exception as e:
             son_hata = str(e)
+            if deneme == 1:
+                break
             try:
                 page = gib_sayfa_ac(context, page)
             except Exception as e2:
                 son_hata = str(e2)
+                break
     return [0.0] * len(kalemler), page, son_hata
 
 
@@ -345,7 +412,7 @@ def anapara_ters_cozum(*args, **kwargs):
             )
             ref_state["sorgu_sayisi"] += 1
             if err is not None:
-                continue
+                break
 
             zam = res[0]
             toplam = round(tahmin + zam, 2)

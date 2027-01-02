@@ -1,23 +1,14 @@
 from datetime import date, datetime
 import io
-import os
+import tempfile
 import pandas as pd
-import requests
 import streamlit as st
+from playwright.sync_api import sync_playwright
 
-try:
-    import hesap_motoru as _hm
-except ImportError:
-    _hm = None
+import hesap_motoru as _hm
 
 st.set_page_config(page_title="Eksik Öncelikli Mahsup Motoru", layout="wide")
 st.title("Eksik Öncelikli GB Mahsup Motoru")
-
-GECIKME_URL = "https://gecikme1.streamlit.app/"
-ANAPARA_URL = "https://anapara.streamlit.app/"
-
-GECIKME_API = st.secrets.get("GECIKME_API_URL", os.getenv("GECIKME_API_URL", "")).strip()
-ANAPARA_API = st.secrets.get("ANAPARA_API_URL", os.getenv("ANAPARA_API_URL", "")).strip()
 
 varsayilan_yon = st.radio(
     "İşaretsiz 'Fark' sütunu",
@@ -62,56 +53,6 @@ def parse_tr_date(val) -> date:
     raise ValueError(f"Tarih okunamadı: {val}")
 
 
-@st.cache_data(show_spinner=False)
-def gecikme_hesapla_dis(ana_para: float, vade_iso: str, odeme_iso: str) -> float:
-    vade = date.fromisoformat(vade_iso)
-    odeme = date.fromisoformat(odeme_iso)
-
-    if _hm is not None and hasattr(_hm, "gecikme_hesapla"):
-        return float(_hm.gecikme_hesapla(ana_para, vade, odeme))
-
-    if GECIKME_API:
-        resp = requests.post(
-            GECIKME_API,
-            json={"tutar": ana_para, "vade": vade_iso, "odeme": odeme_iso},
-            timeout=30,
-        )
-        resp.raise_for_status()
-        return float(resp.json()["gecikme_zammi"])
-
-    raise RuntimeError(
-        f"Gecikme zammı motoru bağlı değil. Repoya 'hesap_motoru.py' ekleyin veya GECIKME_API_URL tanımlayın ({GECIKME_URL})."
-    )
-
-
-@st.cache_data(show_spinner=False)
-def anapara_ters_cozum_dis(hedef_fazla: float, vade_iso: str, odeme_iso: str) -> tuple[float, float]:
-    vade = date.fromisoformat(vade_iso)
-    odeme = date.fromisoformat(odeme_iso)
-
-    if _hm is not None and hasattr(_hm, "anapara_ters_cozum"):
-        sonuc = _hm.anapara_ters_cozum(hedef_fazla, vade, odeme)
-        if isinstance(sonuc, tuple):
-            return float(sonuc[0]), float(sonuc[1])
-        ana_para = float(sonuc)
-        return ana_para, round(hedef_fazla - ana_para, 2)
-
-    if ANAPARA_API:
-        resp = requests.post(
-            ANAPARA_API,
-            json={"toplam": hedef_fazla, "vade": vade_iso, "odeme": odeme_iso},
-            timeout=30,
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        ana_para = float(data["ana_para"])
-        return ana_para, float(data.get("gecikme_zammi", hedef_fazla - ana_para))
-
-    raise RuntimeError(
-        f"Ana para motoru bağlı değil. Repoya 'hesap_motoru.py' ekleyin veya ANAPARA_API_URL tanımlayın ({ANAPARA_URL})."
-    )
-
-
 def tablo_ayristir(text: str, eksik_varsayilan: bool) -> pd.DataFrame:
     df = pd.read_csv(io.StringIO(text), sep="\t", header=None, dtype=str)
     if df.shape[1] < 4:
@@ -152,94 +93,127 @@ if st.button("Mahsup Yap", type="primary"):
             for _, r in df[df["Fark_Sayi"] > 0].sort_values("Tarih").iterrows()
         ]
 
+        durum_kutusu = st.empty()
+        tmp_dir = tempfile.mkdtemp()
+        ref_state = {"sorgu_sayisi": 0, "ref_cache": {}}
         islemler = []
         ex_idx = 0
         fa_idx = 0
         adim = 0
 
-        while ex_idx < len(eksikler):
-            ex = eksikler[ex_idx]
-            if ex["Kalan"] <= 0.005:
-                ex["Kalan"] = 0.0
-                ex_idx += 1
-                continue
+        chromium_path = _hm.chromium_yolu_bul()
+        launch_kwargs = dict(
+            headless=True,
+            args=[
+                "--no-sandbox",
+                "--disable-dev-shm-usage",
+                "--disable-blink-features=AutomationControlled",
+            ],
+        )
+        if chromium_path:
+            launch_kwargs["executable_path"] = chromium_path
 
-            if fa_idx >= len(fazlalar):
-                break
+        with sync_playwright() as p:
+            browser = p.chromium.launch(**launch_kwargs)
+            context = browser.new_context(accept_downloads=True)
+            page = _hm.gib_sayfa_ac(context)
 
-            fa = fazlalar[fa_idx]
-            if fa["Kalan"] <= 0.005:
-                fa["Kalan"] = 0.0
-                fa_idx += 1
-                continue
-
-            adim += 1
-            ex_kalan = round(ex["Kalan"], 2)
-            fa_kalan = round(fa["Kalan"], 2)
-
-            if ex["Tarih"] < fa["Tarih"]:
-                faiz_tam = round(
-                    gecikme_hesapla_dis(ex_kalan, ex["Tarih"].isoformat(), fa["Tarih"].isoformat()),
-                    2,
-                )
-                toplam_ihtiyac = round(ex_kalan + faiz_tam, 2)
-
-                if toplam_ihtiyac <= fa_kalan:
-                    ana_para = ex_kalan
-                    faiz = faiz_tam
-                    fazladan_dusulen = toplam_ihtiyac
+            while ex_idx < len(eksikler):
+                ex = eksikler[ex_idx]
+                if ex["Kalan"] <= 0.005:
                     ex["Kalan"] = 0.0
-                    fa["Kalan"] = round(fa_kalan - toplam_ihtiyac, 2)
-                    durum = "Eksik Sıfırlandı (Tam Karşılama)"
-                    kaynak = GECIKME_URL
                     ex_idx += 1
+                    continue
+
+                if fa_idx >= len(fazlalar):
+                    break
+
+                fa = fazlalar[fa_idx]
+                if fa["Kalan"] <= 0.005:
+                    fa["Kalan"] = 0.0
+                    fa_idx += 1
+                    continue
+
+                adim += 1
+                ex_kalan = round(ex["Kalan"], 2)
+                fa_kalan = round(fa["Kalan"], 2)
+                fa_tarih = fa["Tarih"]
+                ex_tarih = ex["Tarih"]
+
+                if fa_tarih <= ex_tarih:
+                    mahsup_tutar = round(min(ex_kalan, fa_kalan), 2)
+                    ana_para = mahsup_tutar
+                    faiz = 0.0
+                    fazladan_dusulen = mahsup_tutar
+
+                    ex["Kalan"] = round(ex_kalan - mahsup_tutar, 2)
+                    fa["Kalan"] = round(fa_kalan - mahsup_tutar, 2)
+
+                    if ex["Kalan"] <= 0.005 and fa["Kalan"] <= 0.005:
+                        ex["Kalan"] = 0.0
+                        fa["Kalan"] = 0.0
+                        durum = "Eksik ve Fazla Eşit Sıfırlandı (GİB Sorgusu Yok)"
+                        ex_idx += 1
+                        fa_idx += 1
+                    elif ex["Kalan"] <= 0.005:
+                        ex["Kalan"] = 0.0
+                        durum = "Eksik Sıfırlandı (GİB Sorgusu Yok)"
+                        ex_idx += 1
+                    else:
+                        fa["Kalan"] = 0.0
+                        durum = "Fazla Sıfırlandı — Eksik Devam Ediyor (GİB Sorgusu Yok)"
+                        fa_idx += 1
                 else:
-                    ana_para, faiz = anapara_ters_cozum_dis(
-                        fa_kalan, ex["Tarih"].isoformat(), fa["Tarih"].isoformat()
+                    durum_kutusu.info(
+                        f"🔄 Adım {adim}: {ex['GB NO']} ({ex_kalan:.2f} TL) için GİB gecikme zammı sorgulanıyor..."
                     )
-                    ana_para = round(ana_para, 2)
-                    faiz = round(faiz, 2)
-                    fazladan_dusulen = fa_kalan
-                    ex["Kalan"] = round(max(ex_kalan - ana_para, 0.0), 2)
-                    fa["Kalan"] = 0.0
-                    durum = "Fazla Sıfırlandı (Eksik Devam Ediyor)"
-                    kaynak = f"{ANAPARA_URL} & {GECIKME_URL}"
-                    fa_idx += 1
-            else:
-                if ex_kalan <= fa_kalan:
-                    ana_para = ex_kalan
-                    faiz = 0.0
-                    fazladan_dusulen = ex_kalan
-                    ex["Kalan"] = 0.0
-                    fa["Kalan"] = round(fa_kalan - ex_kalan, 2)
-                    durum = "Eksik Sıfırlandı (Zam Yok)"
-                    ex_idx += 1
-                else:
-                    ana_para = fa_kalan
-                    faiz = 0.0
-                    fazladan_dusulen = fa_kalan
-                    ex["Kalan"] = round(ex_kalan - fa_kalan, 2)
-                    fa["Kalan"] = 0.0
-                    durum = "Fazla Sıfırlandı (Eksik Devam Ediyor, Zam Yok)"
-                    fa_idx += 1
-                kaynak = "-"
+                    faiz_tam, page = _hm.gecikme_hesapla(
+                        context, page, tmp_dir, ref_state, ex_kalan, ex_tarih, fa_tarih
+                    )
+                    toplam_ihtiyac = round(ex_kalan + faiz_tam, 2)
 
-            islemler.append({
-                "Adım": adim,
-                "Eksik GB NO": ex["GB NO"],
-                "Eksik Tarih": ex["Tarih"],
-                "Fazla GB NO": fa["GB NO"],
-                "Fazla Tarih": fa["Tarih"],
-                "Eksik Önceki": ex_kalan,
-                "Fazla Önceki": fa_kalan,
-                "Mahsup Ana Para": ana_para,
-                "Faiz / Zam": faiz,
-                "Fazladan Düşülen": fazladan_dusulen,
-                "Eksik Kalan": ex["Kalan"],
-                "Fazla Kalan": fa["Kalan"],
-                "Durum": durum,
-                "Kaynak": kaynak,
-            })
+                    if toplam_ihtiyac <= fa_kalan:
+                        ana_para = ex_kalan
+                        faiz = faiz_tam
+                        fazladan_dusulen = toplam_ihtiyac
+                        ex["Kalan"] = 0.0
+                        fa["Kalan"] = round(fa_kalan - toplam_ihtiyac, 2)
+                        durum = "Eksik Sıfırlandı (Tam Karşılama)"
+                        ex_idx += 1
+                    else:
+                        durum_kutusu.info(
+                            f"🔄 Adım {adim}: Fazla yetersiz ({fa_kalan:.2f} TL). Ters çözüm ile ana para bulunuyor..."
+                        )
+                        ana_para, faiz, page = _hm.anapara_ters_cozum(
+                            context, page, tmp_dir, ref_state, fa_kalan, ex_tarih, fa_tarih
+                        )
+                        fazladan_dusulen = fa_kalan
+                        ex["Kalan"] = round(max(ex_kalan - ana_para, 0.0), 2)
+                        fa["Kalan"] = 0.0
+                        durum = "Fazla Sıfırlandı (Eksik Devam Ediyor)"
+                        fa_idx += 1
+
+                islemler.append({
+                    "Adım": adim,
+                    "Eksik GB NO": ex["GB NO"],
+                    "Eksik Tarih": ex["Tarih"],
+                    "Fazla GB NO": fa["GB NO"],
+                    "Fazla Tarih": fa["Tarih"],
+                    "Eksik Önceki": ex_kalan,
+                    "Fazla Önceki": fa_kalan,
+                    "Mahsup Ana Para": ana_para,
+                    "Faiz / Zam": faiz,
+                    "Fazladan Düşülen": fazladan_dusulen,
+                    "Eksik Kalan": ex["Kalan"],
+                    "Fazla Kalan": fa["Kalan"],
+                    "Durum": durum,
+                })
+
+            browser.close()
+
+        durum_kutusu.success(
+            f"✅ Mahsup tamamlandı (Toplam {ref_state['sorgu_sayisi']} GİB sorgusu)."
+        )
 
         islem_df = pd.DataFrame(islemler)
         ozet_df = pd.DataFrame(

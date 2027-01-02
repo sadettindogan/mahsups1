@@ -1,7 +1,9 @@
 from datetime import date, datetime
 import io
 import json
+import os
 import tempfile
+import time
 import pandas as pd
 import streamlit as st
 from playwright.sync_api import sync_playwright
@@ -9,6 +11,8 @@ from playwright.sync_api import sync_playwright
 import hesap_motoru as _hm
 
 MAX_SATIR = 20
+CHECKPOINT_DIR = os.path.join(tempfile.gettempdir(), "gb_mahsup_checkpoints")
+CHECKPOINT_PATH = os.path.join(CHECKPOINT_DIR, "son_paket.xlsx")
 
 st.set_page_config(page_title="Eksik Öncelikli Mahsup Motoru", layout="wide")
 st.title("Eksik Öncelikli GB Mahsup Motoru")
@@ -100,7 +104,7 @@ def _cache_geri_yukle(obj):
         out = {}
         for k, v in obj.items():
             if isinstance(k, str) and k.startswith("__tuple__:"):
-                key = tuple(_cache_geri_yukle(x) for x in json.loads(k[len("__tuple__:"):]))
+                key = tuple(_cache_geri_yukle(x) for x in json.loads(k[len("__tuple__:") :]))
             else:
                 key = k
             out[key] = _cache_geri_yukle(v)
@@ -167,6 +171,27 @@ def excel_paketi_olustur(islemler, eksikler, fazlalar, adim, ref_cache) -> bytes
     return cikti.getvalue()
 
 
+def checkpoint_kaydet(paket_bytes: bytes, adim: int) -> None:
+    os.makedirs(CHECKPOINT_DIR, exist_ok=True)
+    tmp_path = CHECKPOINT_PATH + ".tmp"
+    with open(tmp_path, "wb") as f:
+        f.write(paket_bytes)
+    os.replace(tmp_path, CHECKPOINT_PATH)
+    st.session_state["son_paket"] = paket_bytes
+    st.session_state["son_adim"] = adim
+
+
+def son_paketi_getir():
+    if "son_paket" in st.session_state:
+        return st.session_state["son_paket"], st.session_state.get("son_adim", 0)
+    if os.path.exists(CHECKPOINT_PATH):
+        with open(CHECKPOINT_PATH, "rb") as f:
+            data = f.read()
+        st.session_state["son_paket"] = data
+        return data, st.session_state.get("son_adim", 0)
+    return None, 0
+
+
 def excel_paketi_yukle(uploaded_file):
     xls = pd.ExcelFile(uploaded_file)
     if "Durum_Paketi" not in xls.sheet_names:
@@ -190,6 +215,24 @@ def excel_paketi_yukle(uploaded_file):
         int(paket.get("adim", 0)),
         ref_cache,
     )
+
+
+def gib_cagrisi_guvenli(fn, context, page, *args, deneme=3, bekleme=4.0):
+    son_hata = None
+    for deneme_no in range(1, deneme + 1):
+        try:
+            return fn(context, page, *args)
+        except Exception as e:
+            son_hata = e
+            if deneme_no == deneme:
+                break
+            time.sleep(bekleme * deneme_no)
+            try:
+                page.close()
+            except Exception:
+                pass
+            page = _hm.gib_sayfa_ac(context)
+    raise son_hata
 
 
 yuklenen_dosya = None
@@ -259,6 +302,11 @@ if st.button(buton_etiketi, type="primary"):
             islemler, eksikler, fazlalar, adim, ref_cache = excel_paketi_yukle(yuklenen_dosya)
             ref_state["ref_cache"] = ref_cache
 
+        if not eksikler:
+            st.warning("Listede mahsup edilecek 'Eksik' (-) satır bulunamadı.")
+        elif not fazlalar:
+            st.warning("Listede mahsup yapacak 'Fazla' (işaretsiz pozitif) satır bulunamadı.")
+
         tmp_dir = tempfile.mkdtemp()
         ex_idx = next((i for i, x in enumerate(eksikler) if x["Kalan"] > 0.005), len(eksikler))
         fa_idx = next((i for i, x in enumerate(fazlalar) if x["Kalan"] > 0.005), len(fazlalar))
@@ -297,6 +345,13 @@ if st.button(buton_etiketi, type="primary"):
                         fa_idx += 1
                         continue
 
+                    if adim > 0 and adim % 10 == 0:
+                        try:
+                            page.close()
+                        except Exception:
+                            pass
+                        page = _hm.gib_sayfa_ac(context)
+
                     adim += 1
                     ex_kalan = round(ex["Kalan"], 2)
                     fa_kalan = round(fa["Kalan"], 2)
@@ -330,8 +385,15 @@ if st.button(buton_etiketi, type="primary"):
                         durum_kutusu.info(
                             f"🔄 Adım {adim}: {ex['GB NO']} ({ex_kalan:.2f} TL) için GİB gecikme zammı sorgulanıyor..."
                         )
-                        faiz_tam, page = _hm.gecikme_hesapla(
-                            context, page, tmp_dir, ref_state, ex_kalan, ex_tarih, fa_tarih
+                        faiz_tam, page = gib_cagrisi_guvenli(
+                            _hm.gecikme_hesapla,
+                            context,
+                            page,
+                            tmp_dir,
+                            ref_state,
+                            ex_kalan,
+                            ex_tarih,
+                            fa_tarih,
                         )
                         toplam_ihtiyac = round(ex_kalan + faiz_tam, 2)
 
@@ -347,8 +409,15 @@ if st.button(buton_etiketi, type="primary"):
                             durum_kutusu.info(
                                 f"🔄 Adım {adim}: Fazla yetersiz ({fa_kalan:.2f} TL). Ters çözüm ile ana para bulunuyor..."
                             )
-                            ana_para, faiz, page = _hm.anapara_ters_cozum(
-                                context, page, tmp_dir, ref_state, fa_kalan, ex_tarih, fa_tarih
+                            ana_para, faiz, page = gib_cagrisi_guvenli(
+                                _hm.anapara_ters_cozum,
+                                context,
+                                page,
+                                tmp_dir,
+                                ref_state,
+                                fa_kalan,
+                                ex_tarih,
+                                fa_tarih,
                             )
                             fazladan_dusulen = fa_kalan
                             ex["Kalan"] = round(max(ex_kalan - ana_para, 0.0), 2)
@@ -371,9 +440,10 @@ if st.button(buton_etiketi, type="primary"):
                         "Fazla Kalan": fa["Kalan"],
                         "Durum": durum,
                     })
-                    st.session_state["son_paket"] = excel_paketi_olustur(
+                    paket_anlik = excel_paketi_olustur(
                         islemler, eksikler, fazlalar, adim, ref_state["ref_cache"]
                     )
+                    checkpoint_kaydet(paket_anlik, adim)
             finally:
                 browser.close()
 
@@ -384,7 +454,8 @@ if st.button(buton_etiketi, type="primary"):
         paket_bytes = excel_paketi_olustur(
             islemler, eksikler, fazlalar, adim, ref_state["ref_cache"]
         )
-        st.session_state["son_paket"] = paket_bytes
+        checkpoint_kaydet(paket_bytes, adim)
+        st.session_state["mahsup_tamamlandi"] = True
 
         islem_df = pd.DataFrame(islemler)
         ozet_df = pd.DataFrame(
@@ -423,15 +494,19 @@ if st.button(buton_etiketi, type="primary"):
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
     except Exception as e:
-        st.error(f"Hata (Adım {adim}): {e}")
-        if "son_paket" in st.session_state:
-            st.warning(
-                "O ana kadarki kayıt korundu. Aşağıdaki dosyayı indirip 'Devam İşlemi' ile yükleyin."
-            )
-            st.download_button(
-                "Kısmi Devam Dosyasını İndir (.xlsx)",
-                data=st.session_state["son_paket"],
-                file_name=f"kismi_mahsup_adim_{adim}.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                key="kismi_indirme_butonu",
-            )
+        st.session_state["son_hata"] = f"Hata (Adım {adim}): {e}"
+        st.error(st.session_state["son_hata"])
+
+yedek_paket, yedek_adim = son_paketi_getir()
+if yedek_paket and not st.session_state.get("mahsup_tamamlandi", False):
+    st.warning(
+        f"Kaydedilmiş kısmi ilerleme bulundu (Adım {yedek_adim}). "
+        "İndirip 'Devam İşlemi' ile kaldığınız yerden sürdürebilirsiniz."
+    )
+    st.download_button(
+        "Kısmi Devam Dosyasını İndir (.xlsx)",
+        data=yedek_paket,
+        file_name=f"kismi_mahsup_adim_{yedek_adim}.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        key="kalici_kismi_indirme_butonu",
+    )

@@ -1,6 +1,8 @@
 from datetime import date, datetime
 import io
+import os
 import pandas as pd
+import requests
 import streamlit as st
 
 st.set_page_config(page_title="Eksik Öncelikli Mahsup Motoru", layout="wide")
@@ -8,6 +10,10 @@ st.title("Eksik Öncelikli GB Mahsup Motoru")
 
 GECIKME_URL = "https://gecikme1.streamlit.app/"
 ANAPARA_URL = "https://anapara.streamlit.app/"
+
+# İsteğe bağlı: Streamlit Secrets veya ortam değişkeni ile API köprüsü tanımlanabilir
+GECIKME_API = st.secrets.get("GECIKME_API_URL", os.getenv("GECIKME_API_URL", "")).strip()
+ANAPARA_API = st.secrets.get("ANAPARA_API_URL", os.getenv("ANAPARA_API_URL", "")).strip()
 
 varsayilan_yon = st.radio(
     "İşaretsiz 'Fark' sütunu",
@@ -53,23 +59,39 @@ def parse_tr_date(val) -> date:
     raise ValueError(f"Tarih okunamadı: {val}")
 
 
-def gecikme_hesapla_dis(ana_para: float, vade_tarihi: date, odeme_tarihi: date) -> float:
-    """
-    gecikme1.streamlit.app üzerindeki hesap motoruna bağlanacak adaptör.
-    Dış servis çağrısı/önbellek bağlanana kadar None döndürür.
-    """
-    raise NotImplementedError(
-        f"Gecikme zammı servisi bağlı değil ({GECIKME_URL})."
+@st.cache_data(show_spinner=False)
+def gecikme_hesapla_dis(ana_para: float, vade_iso: str, odeme_iso: str) -> float:
+    if GECIKME_API:
+        resp = requests.post(
+            GECIKME_API,
+            json={"tutar": ana_para, "vade": vade_iso, "odeme": odeme_iso},
+            timeout=30,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        return float(data["gecikme_zammi"])
+
+    raise RuntimeError(
+        f"Gecikme zammı servisine doğrudan API erişimi yok ({GECIKME_URL}). "
+        "Ortak hesaplama modülünü bağlayın veya GECIKME_API_URL tanımlayın."
     )
 
 
-def anapara_ters_cozum_dis(hedef_fazla: float, vade_tarihi: date, odeme_tarihi: date) -> tuple[float, float]:
-    """
-    anapara.streamlit.app üzerindeki ters çözüm motoruna bağlanacak adaptör.
-    Döndürür: (ana_para, gecikme_zammi)
-    """
-    raise NotImplementedError(
-        f"Ana para servisi bağlı değil ({ANAPARA_URL})."
+@st.cache_data(show_spinner=False)
+def anapara_ters_cozum_dis(hedef_fazla: float, vade_iso: str, odeme_iso: str) -> tuple[float, float]:
+    if ANAPARA_API:
+        resp = requests.post(
+            ANAPARA_API,
+            json={"toplam": hedef_fazla, "vade": vade_iso, "odeme": odeme_iso},
+            timeout=30,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        return float(data["ana_para"]), float(data.get("gecikme_zammi", hedef_fazla - float(data["ana_para"])))
+
+    raise RuntimeError(
+        f"Ana para servisine doğrudan API erişimi yok ({ANAPARA_URL}). "
+        "Ortak hesaplama modülünü bağlayın veya ANAPARA_API_URL tanımlayın."
     )
 
 
@@ -139,7 +161,10 @@ if st.button("Mahsup Yap", type="primary"):
             fa_kalan = round(fa["Kalan"], 2)
 
             if ex["Tarih"] < fa["Tarih"]:
-                faiz_tam = round(float(gecikme_hesapla_dis(ex_kalan, ex["Tarih"], fa["Tarih"])), 2)
+                faiz_tam = round(
+                    gecikme_hesapla_dis(ex_kalan, ex["Tarih"].isoformat(), fa["Tarih"].isoformat()),
+                    2,
+                )
                 toplam_ihtiyac = round(ex_kalan + faiz_tam, 2)
 
                 if toplam_ihtiyac <= fa_kalan:
@@ -152,9 +177,11 @@ if st.button("Mahsup Yap", type="primary"):
                     kaynak = GECIKME_URL
                     ex_idx += 1
                 else:
-                    ana_para, faiz = anapara_ters_cozum_dis(fa_kalan, ex["Tarih"], fa["Tarih"])
-                    ana_para = round(float(ana_para), 2)
-                    faiz = round(float(faiz), 2)
+                    ana_para, faiz = anapara_ters_cozum_dis(
+                        fa_kalan, ex["Tarih"].isoformat(), fa["Tarih"].isoformat()
+                    )
+                    ana_para = round(ana_para, 2)
+                    faiz = round(faiz, 2)
                     fazladan_dusulen = fa_kalan
                     ex["Kalan"] = round(max(ex_kalan - ana_para, 0.0), 2)
                     fa["Kalan"] = 0.0

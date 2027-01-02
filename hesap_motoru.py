@@ -12,28 +12,7 @@ from playwright.sync_api import sync_playwright
 GIB_URL = "https://dijital.gib.gov.tr/hesaplamalar/GecikmeZamVeFaizHesaplama"
 TARIH_TAM_PATTERN = re.compile(r"^(\d{1,2})[./](\d{1,2})[./](\d{4})$")
 
-DEFAULT_TIMEOUT_MS = int(os.environ.get("GIB_TIMEOUT_MS", "25000"))
-RESULT_TIMEOUT_MS = int(os.environ.get("GIB_RESULT_TIMEOUT_MS", "35000"))
-
-RATE_LIMIT_KEYWORDS = (
-    "servis istek limiti",
-    "istek limiti",
-    "çok fazla istek",
-    "too many requests",
-    "daha sonra deneyiniz",
-    "captcha",
-    "engell",
-)
-
 _VARSAYILAN_STATE = {"sorgu_sayisi": 0, "ref_cache": {}}
-
-
-class GibRateLimitError(RuntimeError):
-    """GİB istek limiti veya engeli algılandığında fırlatılır."""
-
-
-class GibMotorError(RuntimeError):
-    """GİB otomasyon/okuma hatası için aşama bilgisi taşır."""
 
 
 def chromium_yolu_bul():
@@ -98,19 +77,10 @@ def miktar_tr_str(deger) -> str:
 
 def parse_gib_sayi(val) -> float:
     if val is None:
-        raise ValueError("Boş sayısal değer")
+        return 0.0
     if isinstance(val, (int, float)):
         return float(val)
-    s = (
-        str(val)
-        .replace("TL", "")
-        .replace("₺", "")
-        .replace("\xa0", "")
-        .replace(" ", "")
-        .strip()
-    )
-    if not s:
-        raise ValueError("Boş sayısal metin")
+    s = str(val).strip().replace(" ", "")
     if "," in s and "." in s:
         s = s.replace(".", "").replace(",", ".")
     elif "," in s:
@@ -118,191 +88,73 @@ def parse_gib_sayi(val) -> float:
     return float(s)
 
 
-def _sayfa_uyarisi_bul(page):
-    selectors = (
-        "[role='alert']",
-        ".MuiAlert-message",
-        ".MuiSnackbarContent-message",
-        ".ant-message-notice-content",
-    )
-    bulunan = []
-    for sel in selectors:
-        try:
-            for loc in page.locator(sel).all():
-                if loc.is_visible():
-                    txt = " ".join((loc.inner_text() or "").split()).strip()
-                    if txt and txt not in bulunan:
-                        bulunan.append(txt[:300])
-        except Exception:
-            continue
-    if not bulunan:
-        return None
-    birlesik = " | ".join(bulunan)
-    low = birlesik.lower()
-    if any(k in low for k in RATE_LIMIT_KEYWORDS):
-        raise GibRateLimitError(f"GİB rate limit: {birlesik}")
-    return birlesik
-
-
-def gib_sayfa_ac(context, eski_page=None, headless_hint=None):
+def gib_sayfa_ac(context, eski_page=None):
     if eski_page is not None:
         try:
             eski_page.close()
         except Exception:
             pass
     page = context.new_page()
-    page.set_default_timeout(DEFAULT_TIMEOUT_MS)
+    page.set_default_timeout(25000)
+    page.goto(GIB_URL, wait_until="domcontentloaded", timeout=40000)
     try:
-        page.goto(GIB_URL, wait_until="domcontentloaded", timeout=45000)
-        try:
-            page.wait_for_load_state("networkidle", timeout=20000)
-        except Exception:
-            pass
-        page.wait_for_selector("input[id^='odenecekMiktar']", state="visible", timeout=25000)
-        _sayfa_uyarisi_bul(page)
-        time.sleep(0.4)
-        return page
-    except GibRateLimitError:
-        raise
-    except Exception as e:
-        raise GibMotorError(f"[NAV] GİB sayfası açılamadı: {type(e).__name__}: {e}") from e
-
-
-def _form_satir_sayisi(page) -> int:
-    return page.locator("input[id^='odenecekMiktar']").count()
-
-
-def _yeni_satir_ekle(page) -> None:
-    once = _form_satir_sayisi(page)
-    btn = page.locator("button[aria-label='add']").first
-    btn.wait_for(state="visible", timeout=10000)
-    btn.scroll_into_view_if_needed()
-    btn.click()
-    deadline = time.monotonic() + 6.0
-    while time.monotonic() < deadline:
-        if _form_satir_sayisi(page) > once:
-            return
-        time.sleep(0.2)
-    raise GibMotorError("[FORM] Yeni satır eklenemedi.")
-
-
-def _gecikme_tipi_ayarla(page, idx: int) -> None:
-    # 0-tabanlı form alanında id genelde gecikmeTipi1 olur
-    candidates = [f"#gecikmeTipi{idx + 1}", f"#gecikmeTipi{idx}"]
-    for sel in candidates:
-        loc = page.locator(sel)
-        if loc.count() == 0:
-            continue
-        mevcut_input = page.locator(f"input[name='{sel.lstrip('#')}']")
-        if mevcut_input.count() > 0:
-            val = (mevcut_input.first.get_attribute("value") or "").lower()
-            if "gecikme" in val or "zam" in val:
-                return
-        box = loc.first
-        box.scroll_into_view_if_needed()
-        box.click()
-        time.sleep(0.3)
-        page.wait_for_selector("ul[role='listbox']", timeout=8000)
-        secenek = page.locator("li[data-value='Gecikme Zammı'], li:has-text('Gecikme Zammı')")
-        if secenek.count() > 0:
-            secenek.first.click()
-        else:
-            page.keyboard.press("Escape")
-        return
-
-
-def _formu_temizle(page) -> None:
-    reset_btn = page.locator("#reset")
-    if reset_btn.count() > 0 and reset_btn.first.is_visible():
-        reset_btn.first.click()
-        page.wait_for_selector("input[id^='odenecekMiktar']", state="visible", timeout=15000)
-        time.sleep(0.3)
-
-
-def _sonucu_bekle(page) -> str | None:
-    deadline = time.monotonic() + (RESULT_TIMEOUT_MS / 1000.0)
-    son_uyari = None
-    while time.monotonic() < deadline:
-        uyari = _sayfa_uyarisi_bul(page)  # GibRateLimitError doğrudan çıkar
-        if uyari:
-            son_uyari = uyari
-        pdf_btn = page.locator("#exportPdfButton")
-        if pdf_btn.count() > 0:
-            try:
-                if pdf_btn.first.is_visible() and pdf_btn.first.is_enabled():
-                    return son_uyari
-            except Exception:
-                pass
-        time.sleep(0.35)
-    ek = f" (Uyarı: {son_uyari})" if son_uyari else ""
-    raise GibMotorError(f"[SONUC] Hesaplama sonucu zamanında oluşmadı{ek}.")
-
-
-def _ekrandan_zam_oku(page, adet: int):
-    # Sayfada tablo/sonuç satırında gecikme zammı görünüyorsa hızlıca oku
-    try:
-        rows = page.locator("table tbody tr")
-        if rows.count() >= adet:
-            out = []
-            for i in range(adet):
-                cells = [c.inner_text().strip() for c in rows.nth(i).locator("td").all()]
-                if len(cells) >= 7:
-                    out.append(round(parse_gib_sayi(cells[6]), 2))
-            if len(out) == adet:
-                return out
+        page.wait_for_load_state("networkidle", timeout=20000)
     except Exception:
         pass
-    return None
+    page.wait_for_selector("#odenecekMiktar1", state="visible", timeout=25000)
+    time.sleep(0.5)
+    return page
 
 
-def _excelden_zam_oku(page, tmp_dir: str, etiket: str, adet: int) -> list[float]:
-    stamp = int(time.time() * 1000)
-    excel_yolu = os.path.join(tmp_dir, f"{etiket}_{stamp}.xlsx")
-    try:
-        with page.expect_download(timeout=45000) as dl_info:
-            page.get_by_text("Excel'e Aktar").first.click()
-        dl_info.value.save_as(excel_yolu)
+def _satir_sayisi(page) -> int:
+    return len(page.query_selector_all("input[id^='odenecekMiktar']"))
 
-        wb = load_workbook(excel_yolu, data_only=True)
-        ws = wb.active
-        rows = list(ws.iter_rows(values_only=True))
-        if not rows:
-            raise GibMotorError("[EXCEL] İndirilen Excel boş.")
 
-        header_r = None
-        zam_c = None
-        for r_i, row in enumerate(rows[:10]):
-            for c_i, cell in enumerate(row):
-                t = str(cell or "").lower()
-                if "gecikme" in t or "zam" in t:
-                    header_r = r_i
-                    zam_c = c_i
-                    break
-            if header_r is not None:
-                break
+def _yeni_satir_ekle(page) -> bool:
+    once = _satir_sayisi(page)
+    for _ in range(5):
+        btn = page.query_selector("button[aria-label='add']")
+        if not btn:
+            time.sleep(0.5)
+            continue
+        btn.scroll_into_view_if_needed()
+        btn.click()
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            if _satir_sayisi(page) > once:
+                return True
+            time.sleep(0.2)
+    return False
 
-        sonuclar = []
-        if header_r is not None and zam_c is not None:
-            for i in range(adet):
-                satir = rows[header_r + 1 + i]
-                sonuclar.append(round(parse_gib_sayi(satir[zam_c]), 2))
-            return sonuclar
 
-        for i in range(adet):
-            sonuclar.append(round(parse_gib_sayi(ws[f"G{3 + i}"].value), 2))
-        return sonuclar
-    except GibRateLimitError:
-        raise
-    except GibMotorError:
-        raise
-    except Exception as e:
-        raise GibMotorError(f"[EXCEL] Okuma hatası: {type(e).__name__}: {e}") from e
-    finally:
-        if os.path.exists(excel_yolu):
-            try:
-                os.remove(excel_yolu)
-            except Exception:
-                pass
+def _dropdown_sec(page, form_index: int):
+    dropdown_id = f"gecikmeTipi{form_index}"
+    mevcut = page.query_selector(f"input[name='{dropdown_id}']")
+    if mevcut:
+        mevcut_deger = mevcut.get_attribute("value") or ""
+        if "Gecikme Zammı" in mevcut_deger or "gecikmezammi" in mevcut_deger.lower():
+            return
+    dropdown_div = page.wait_for_selector(f"#{dropdown_id}", timeout=8000)
+    dropdown_div.scroll_into_view_if_needed()
+    dropdown_div.click()
+    time.sleep(0.35)
+    page.wait_for_selector("ul[role='listbox']", timeout=8000)
+    gecikme_li = (
+        page.query_selector("li[data-value='Gecikme Zammı']")
+        or page.query_selector("li:has-text('Gecikme Zammı')")
+    )
+    if gecikme_li:
+        gecikme_li.click()
+    else:
+        page.keyboard.press("Escape")
+
+
+def _formu_sifirla(page):
+    reset_btn = page.query_selector("#reset")
+    if reset_btn and reset_btn.is_visible():
+        reset_btn.click()
+        page.wait_for_selector("#odenecekMiktar1", timeout=15000)
+        time.sleep(0.35)
 
 
 def gib_grup_sorgu(
@@ -311,93 +163,90 @@ def gib_grup_sorgu(
     kalemler: list[tuple[float, date, date]],
     etiket: str = "grup",
     reset_yap: bool = True,
-) -> list[float]:
+):
     if reset_yap:
-        _formu_temizle(page)
+        _formu_sifirla(page)
+
+    for idx, (miktar, vade, odeme) in enumerate(kalemler):
+        form_index = _satir_sayisi(page)
+        if idx == 0:
+            _dropdown_sec(page, form_index)
+
+        inp_miktar = page.wait_for_selector(f"#odenecekMiktar{form_index}", timeout=15000)
+        inp_miktar.click()
+        inp_miktar.fill("")
+        inp_miktar.fill(miktar_tr_str(miktar))
+
+        inp_vade = page.wait_for_selector(f"#vadeTarihi{form_index}", timeout=15000)
+        inp_vade.click()
+        inp_vade.fill("")
+        inp_vade.fill(tarih_str(vade))
+        page.keyboard.press("Escape")
+
+        inp_odeme = page.wait_for_selector(f"#odemeTarihi{form_index}", timeout=15000)
+        inp_odeme.click()
+        inp_odeme.fill("")
+        inp_odeme.fill(tarih_str(odeme))
+        page.keyboard.press("Escape")
+
+        if idx < len(kalemler) - 1:
+            if not _yeni_satir_ekle(page):
+                raise RuntimeError("GİB formunda yeni satır eklenemedi.")
+
+    page.wait_for_selector("#submit:enabled", timeout=15000)
+    page.click("#submit")
+    page.wait_for_selector("#exportPdfButton:enabled", timeout=35000)
+    time.sleep(0.5)
+
+    stamp = int(time.time() * 1000)
+    excel_yolu = os.path.join(tmp_dir, f"{etiket}_{stamp}.xlsx")
+    sonuclar = []
 
     try:
-        for idx, (miktar, vade, odeme) in enumerate(kalemler):
-            while _form_satir_sayisi(page) <= idx:
-                _yeni_satir_ekle(page)
-            if idx == 0:
-                _gecikme_tipi_ayarla(page, idx)
+        with page.expect_download(timeout=60000) as xl_info:
+            page.get_by_text("Excel'e Aktar").click()
+        xl_info.value.save_as(excel_yolu)
 
-            miktar_inp = page.locator("input[id^='odenecekMiktar']").nth(idx)
-            vade_inp = page.locator("input[id^='vadeTarihi']").nth(idx)
-            odeme_inp = page.locator("input[id^='odemeTarihi']").nth(idx)
+        wb = load_workbook(excel_yolu, data_only=True)
+        ws = wb.active
+        for i in range(len(kalemler)):
+            sonuclar.append(round(parse_gib_sayi(ws[f"G{3 + i}"].value), 2))
+    finally:
+        if os.path.exists(excel_yolu):
+            try:
+                os.remove(excel_yolu)
+            except Exception:
+                pass
 
-            miktar_inp.click()
-            miktar_inp.fill("")
-            miktar_inp.fill(miktar_tr_str(miktar))
-
-            vade_inp.click()
-            vade_inp.fill("")
-            vade_inp.fill(tarih_str(vade))
-            page.keyboard.press("Escape")
-
-            odeme_inp.click()
-            odeme_inp.fill("")
-            odeme_inp.fill(tarih_str(odeme))
-            page.keyboard.press("Escape")
-    except GibRateLimitError:
-        raise
-    except GibMotorError:
-        raise
-    except Exception as e:
-        raise GibMotorError(f"[FORM] Alan doldurma hatası: {type(e).__name__}: {e}") from e
-
-    try:
-        submit = page.locator("#submit")
-        submit.wait_for(state="visible", timeout=15000)
-        submit.click()
-    except GibRateLimitError:
-        raise
-    except Exception as e:
-        raise GibMotorError(f"[SUBMIT] Gönderim hatası: {type(e).__name__}: {e}") from e
-
-    _sonucu_bekle(page)
-    time.sleep(0.35)
-
-    ekran_sonucu = _ekrandan_zam_oku(page, len(kalemler))
-    if ekran_sonucu is not None:
-        return ekran_sonucu
-    return _excelden_zam_oku(page, tmp_dir, etiket, len(kalemler))
+    time.sleep(0.4)
+    return sonuclar
 
 
 def gib_sorgu_kurtarmali(context, page, tmp_dir, kalemler, etiket, ilk_mi=False):
-    try:
-        sonuc = gib_grup_sorgu(
-            page,
-            tmp_dir,
-            kalemler,
-            etiket=etiket,
-            reset_yap=not ilk_mi,
-        )
-        return sonuc, page, None
-    except GibRateLimitError:
-        raise
-    except Exception as e:
-        # İlk denemede sayfa tazeleyip tek bir kurtarma sorgusu dene
+    son_hata = None
+    for deneme in range(2):
         try:
-            page = gib_sayfa_ac(context, page)
-            sonuc = gib_grup_sorgu(
+            res = gib_grup_sorgu(
                 page,
                 tmp_dir,
                 kalemler,
-                etiket=f"{etiket}_retry",
-                reset_yap=False,
+                etiket=etiket,
+                reset_yap=not (ilk_mi and deneme == 0),
             )
-            return sonuc, page, None
-        except GibRateLimitError:
-            raise
-        except Exception as e2:
-            return [0.0] * len(kalemler), page, f"{e} || kurtarma: {e2}"
+            return res, page, None
+        except Exception as e:
+            son_hata = str(e)
+            try:
+                page = gib_sayfa_ac(context, page)
+            except Exception as e2:
+                son_hata = str(e2)
+    return [0.0] * len(kalemler), page, son_hata
 
 
-def _playwright_baslat(headless: bool = True):
+def _playwright_baslat():
     p = sync_playwright().start()
     launch_kwargs = dict(
-        headless=headless,
+        headless=True,
         args=[
             "--no-sandbox",
             "--disable-dev-shm-usage",
@@ -417,18 +266,14 @@ def gecikme_hesapla(*args, **kwargs):
     if len(args) == 7:
         context, page, tmp_dir, ref_state, ana_para, vade, odeme = args
         ilk_mi = ref_state["sorgu_sayisi"] == 0
-        try:
-            sonuclar, page, err = gib_sorgu_kurtarmali(
-                context,
-                page,
-                tmp_dir,
-                [(ana_para, vade, odeme)],
-                f"gz_{ref_state['sorgu_sayisi']}",
-                ilk_mi=ilk_mi,
-            )
-        except GibRateLimitError:
-            ref_state["sorgu_sayisi"] += 1
-            raise
+        sonuclar, page, err = gib_sorgu_kurtarmali(
+            context,
+            page,
+            tmp_dir,
+            [(ana_para, vade, odeme)],
+            f"gz_{ref_state['sorgu_sayisi']}",
+            ilk_mi=ilk_mi,
+        )
         ref_state["sorgu_sayisi"] += 1
         if err is not None:
             raise RuntimeError(f"GİB gecikme zammı sorgusu başarısız: {err}")
@@ -436,9 +281,8 @@ def gecikme_hesapla(*args, **kwargs):
 
     if len(args) == 3:
         ana_para, vade, odeme = args
-        headless = bool(kwargs.get("headless", True))
         tmp_dir = tempfile.mkdtemp()
-        p, browser, context, page = _playwright_baslat(headless=headless)
+        p, browser, context, page = _playwright_baslat()
         try:
             zam, _ = gecikme_hesapla(
                 context, page, tmp_dir, _VARSAYILAN_STATE, ana_para, vade, odeme
@@ -467,18 +311,14 @@ def anapara_ters_cozum(*args, **kwargs):
             ref_zam = ref_state["ref_cache"][ref_key]
         else:
             ilk_mi = ref_state["sorgu_sayisi"] == 0
-            try:
-                res, page, ref_err = gib_sorgu_kurtarmali(
-                    context,
-                    page,
-                    tmp_dir,
-                    [(ref_miktar, vade, odeme)],
-                    "ref",
-                    ilk_mi=ilk_mi,
-                )
-            except GibRateLimitError:
-                ref_state["sorgu_sayisi"] += 1
-                raise
+            res, page, ref_err = gib_sorgu_kurtarmali(
+                context,
+                page,
+                tmp_dir,
+                [(ref_miktar, vade, odeme)],
+                "ref",
+                ilk_mi=ilk_mi,
+            )
             ref_state["sorgu_sayisi"] += 1
             if ref_err is not None:
                 raise RuntimeError(f"GİB referans sorgusu başarısız: {ref_err}")
@@ -495,18 +335,14 @@ def anapara_ters_cozum(*args, **kwargs):
 
         for adim in range(1, 7):
             ilk_mi = ref_state["sorgu_sayisi"] == 0
-            try:
-                res, page, err = gib_sorgu_kurtarmali(
-                    context,
-                    page,
-                    tmp_dir,
-                    [(tahmin, vade, odeme)],
-                    f"ap_{adim}",
-                    ilk_mi=ilk_mi,
-                )
-            except GibRateLimitError:
-                ref_state["sorgu_sayisi"] += 1
-                raise
+            res, page, err = gib_sorgu_kurtarmali(
+                context,
+                page,
+                tmp_dir,
+                [(tahmin, vade, odeme)],
+                f"ap_{adim}",
+                ilk_mi=ilk_mi,
+            )
             ref_state["sorgu_sayisi"] += 1
             if err is not None:
                 continue
@@ -532,9 +368,8 @@ def anapara_ters_cozum(*args, **kwargs):
     if len(args) in (3, 4):
         hedef_toplam, vade, odeme = args[:3]
         max_eksik = args[3] if len(args) == 4 else float(kwargs.get("max_eksik", 1.0))
-        headless = bool(kwargs.get("headless", True))
         tmp_dir = tempfile.mkdtemp()
-        p, browser, context, page = _playwright_baslat(headless=headless)
+        p, browser, context, page = _playwright_baslat()
         try:
             ana_para, zam, _ = anapara_ters_cozum(
                 context, page, tmp_dir, _VARSAYILAN_STATE, hedef_toplam, vade, odeme, max_eksik

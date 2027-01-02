@@ -1,5 +1,6 @@
 from datetime import date, datetime
 import io
+import json
 import tempfile
 import pandas as pd
 import streamlit as st
@@ -7,26 +8,22 @@ from playwright.sync_api import sync_playwright
 
 import hesap_motoru as _hm
 
+MAX_SATIR = 20
+
 st.set_page_config(page_title="Eksik Öncelikli Mahsup Motoru", layout="wide")
 st.title("Eksik Öncelikli GB Mahsup Motoru")
 
 st.warning(
-    "Uyarı:eksik ödeme önünde - işareti olacak şekilde, fazla ödemeye işaret olmadan girilmeli."
-    "Tutar verisi nokta (.) olmadan ondalık virgülle ve iki ondalık olacak şekilde girilmelidir."
+    "Uyarı: eksik ödeme önünde - işareti olacak şekilde, fazla ödemeye işaret olmadan girilmeli. "
+    "Tutar verisi nokta (.) olmadan ondalık virgülle ve iki ondalık olacak şekilde girilmelidir. "
+    f"Tek seferde en fazla {MAX_SATIR} satır önerilir; daha uzun listelerde zorlanma olursa "
+    "kısmi Excel çıktısı alınır ve 'Devam İşlemi' ile kaldığınız yerden sürdürülür."
 )
 
-varsayilan_metin = (
-    "51\t25341300EX00098381\t6.02.2025\t-5003,29\n"
-    "50\t25341300EX00103779\t7.02.2025\t-3513,49\n"
-    "49\t25341300EX00112550\t11.02.2025\t-7907,48\n"
-    "48\t25341300EX00119461\t13.02.2025\t8000,00\n"
-    "47\t25341300EX00136174\t19.02.2025\t1200,00"
-)
-
-raw_text = st.text_area(
-    "Excel'den kopyalayıp yapıştırın (TS, GB NO, GB TARİH, Fark)",
-    value=varsayilan_metin,
-    height=180,
+islem_tipi = st.radio(
+    "İşlem Türü",
+    ["İlk İşlem", "Devam İşlemi"],
+    horizontal=True,
 )
 
 
@@ -63,38 +60,146 @@ def tablo_ayristir(text: str) -> pd.DataFrame:
     return df
 
 
-if st.button("Mahsup Yap", type="primary"):
+def excel_paketi_olustur(islemler, eksikler, fazlalar, adim, ref_cache) -> bytes:
+    islem_df = pd.DataFrame(islemler)
+    ozet_df = pd.DataFrame(
+        [
+            {
+                "GB NO": x["GB NO"],
+                "Tip": "Eksik",
+                "Tarih": str(x["Tarih"]),
+                "İlk Tutar": x["Ilk_Tutar"],
+                "Kalan": x["Kalan"],
+            }
+            for x in eksikler
+        ]
+        + [
+            {
+                "GB NO": x["GB NO"],
+                "Tip": "Fazla",
+                "Tarih": str(x["Tarih"]),
+                "İlk Tutar": x["Ilk_Tutar"],
+                "Kalan": x["Kalan"],
+            }
+            for x in fazlalar
+        ]
+    )
+
+    paket = {
+        "adim": adim,
+        "ref_cache": ref_cache,
+        "islemler": islemler,
+        "eksikler": [
+            {**x, "Tarih": str(x["Tarih"])} for x in eksikler
+        ],
+        "fazlalar": [
+            {**x, "Tarih": str(x["Tarih"])} for x in fazlalar
+        ],
+    }
+    durum_df = pd.DataFrame([{"paket_json": json.dumps(paket, ensure_ascii=False)}])
+
+    cikti = io.BytesIO()
+    with pd.ExcelWriter(cikti, engine="openpyxl") as writer:
+        islem_df.to_excel(writer, sheet_name="Mahsup_Adimlari", index=False)
+        ozet_df.to_excel(writer, sheet_name="Kalan_Ozet", index=False)
+        durum_df.to_excel(writer, sheet_name="Durum_Paketi", index=False)
+    return cikti.getvalue()
+
+
+def excel_paketi_yukle(uploaded_file):
+    xls = pd.ExcelFile(uploaded_file)
+    if "Durum_Paketi" not in xls.sheet_names:
+        raise ValueError("Yüklenen Excel'de 'Durum_Paketi' sayfası bulunamadı.")
+    durum_df = pd.read_excel(xls, sheet_name="Durum_Paketi")
+    paket = json.loads(durum_df.loc[0, "paket_json"])
+
+    eksikler = [
+        {**x, "Tarih": date.fromisoformat(str(x["Tarih"])[:10])}
+        for x in paket["eksikler"]
+    ]
+    fazlalar = [
+        {**x, "Tarih": date.fromisoformat(str(x["Tarih"])[:10])}
+        for x in paket["fazlalar"]
+    ]
+    return (
+        paket.get("islemler", []),
+        eksikler,
+        fazlalar,
+        int(paket.get("adim", 0)),
+        paket.get("ref_cache", {}),
+    )
+
+
+yuklenen_dosya = None
+raw_text = ""
+
+if islem_tipi == "İlk İşlem":
+    varsayilan_metin = (
+        "51\t25341300EX00098381\t6.02.2025\t-5003,29\n"
+        "50\t25341300EX00103779\t7.02.2025\t-3513,49\n"
+        "49\t25341300EX00112550\t11.02.2025\t-7907,48\n"
+        "48\t25341300EX00119461\t13.02.2025\t8000,00\n"
+        "47\t25341300EX00136174\t19.02.2025\t1200,00"
+    )
+    raw_text = st.text_area(
+        "Excel'den kopyalayıp yapıştırın (TS, GB NO, GB TARİH, Fark)",
+        value=varsayilan_metin,
+        height=180,
+    )
+else:
+    yuklenen_dosya = st.file_uploader(
+        "Bitmeyen işlemin Excel dosyasını yükleyin (.xlsx)",
+        type=["xlsx"],
+    )
+
+buton_etiketi = "Mahsupu Başlat" if islem_tipi == "İlk İşlem" else "Kaldığı Yerden Devam Et"
+
+if st.button(buton_etiketi, type="primary"):
+    islemler = []
+    eksikler = []
+    fazlalar = []
+    adim = 0
+    ref_state = {"sorgu_sayisi": 0, "ref_cache": {}}
+    durum_kutusu = st.empty()
+
     try:
-        df = tablo_ayristir(raw_text)
+        if islem_tipi == "İlk İşlem":
+            df = tablo_ayristir(raw_text)
+            if len(df) > MAX_SATIR:
+                st.info(
+                    f"Tabloda {len(df)} satır var (önerilen sınır: {MAX_SATIR}). "
+                    "Olası kesintide kısmi Excel çıktısı üretilecektir."
+                )
 
-        eksikler = [
-            {
-                "TS": r["TS"],
-                "GB NO": r["GB NO"],
-                "Tarih": r["Tarih"],
-                "Ilk_Tutar": round(abs(r["Fark_Sayi"]), 2),
-                "Kalan": round(abs(r["Fark_Sayi"]), 2),
-            }
-            for _, r in df[df["Fark_Sayi"] < 0].sort_values("Tarih").iterrows()
-        ]
-        fazlalar = [
-            {
-                "TS": r["TS"],
-                "GB NO": r["GB NO"],
-                "Tarih": r["Tarih"],
-                "Ilk_Tutar": round(r["Fark_Sayi"], 2),
-                "Kalan": round(r["Fark_Sayi"], 2),
-            }
-            for _, r in df[df["Fark_Sayi"] > 0].sort_values("Tarih").iterrows()
-        ]
+            eksikler = [
+                {
+                    "TS": r["TS"],
+                    "GB NO": r["GB NO"],
+                    "Tarih": r["Tarih"],
+                    "Ilk_Tutar": round(abs(r["Fark_Sayi"]), 2),
+                    "Kalan": round(abs(r["Fark_Sayi"]), 2),
+                }
+                for _, r in df[df["Fark_Sayi"] < 0].sort_values("Tarih").iterrows()
+            ]
+            fazlalar = [
+                {
+                    "TS": r["TS"],
+                    "GB NO": r["GB NO"],
+                    "Tarih": r["Tarih"],
+                    "Ilk_Tutar": round(r["Fark_Sayi"], 2),
+                    "Kalan": round(r["Fark_Sayi"], 2),
+                }
+                for _, r in df[df["Fark_Sayi"] > 0].sort_values("Tarih").iterrows()
+            ]
+        else:
+            if yuklenen_dosya is None:
+                raise ValueError("Devam işlemi için bir .xlsx dosyası yüklemelisiniz.")
+            islemler, eksikler, fazlalar, adim, ref_cache = excel_paketi_yukle(yuklenen_dosya)
+            ref_state["ref_cache"] = ref_cache
 
-        durum_kutusu = st.empty()
         tmp_dir = tempfile.mkdtemp()
-        ref_state = {"sorgu_sayisi": 0, "ref_cache": {}}
-        islemler = []
-        ex_idx = 0
-        fa_idx = 0
-        adim = 0
+        ex_idx = next((i for i, x in enumerate(eksikler) if x["Kalan"] > 0.005), len(eksikler))
+        fa_idx = next((i for i, x in enumerate(fazlalar) if x["Kalan"] > 0.005), len(fazlalar))
 
         chromium_path = _hm.chromium_yolu_bul()
         launch_kwargs = dict(
@@ -113,102 +218,111 @@ if st.button("Mahsup Yap", type="primary"):
             context = browser.new_context(accept_downloads=True)
             page = _hm.gib_sayfa_ac(context)
 
-            while ex_idx < len(eksikler):
-                ex = eksikler[ex_idx]
-                if ex["Kalan"] <= 0.005:
-                    ex["Kalan"] = 0.0
-                    ex_idx += 1
-                    continue
-
-                if fa_idx >= len(fazlalar):
-                    break
-
-                fa = fazlalar[fa_idx]
-                if fa["Kalan"] <= 0.005:
-                    fa["Kalan"] = 0.0
-                    fa_idx += 1
-                    continue
-
-                adim += 1
-                ex_kalan = round(ex["Kalan"], 2)
-                fa_kalan = round(fa["Kalan"], 2)
-                fa_tarih = fa["Tarih"]
-                ex_tarih = ex["Tarih"]
-
-                if fa_tarih <= ex_tarih:
-                    mahsup_tutar = round(min(ex_kalan, fa_kalan), 2)
-                    ana_para = mahsup_tutar
-                    faiz = 0.0
-                    fazladan_dusulen = mahsup_tutar
-
-                    ex["Kalan"] = round(ex_kalan - mahsup_tutar, 2)
-                    fa["Kalan"] = round(fa_kalan - mahsup_tutar, 2)
-
-                    if ex["Kalan"] <= 0.005 and fa["Kalan"] <= 0.005:
+            try:
+                while ex_idx < len(eksikler):
+                    ex = eksikler[ex_idx]
+                    if ex["Kalan"] <= 0.005:
                         ex["Kalan"] = 0.0
+                        ex_idx += 1
+                        continue
+
+                    if fa_idx >= len(fazlalar):
+                        break
+
+                    fa = fazlalar[fa_idx]
+                    if fa["Kalan"] <= 0.005:
                         fa["Kalan"] = 0.0
-                        durum = "Eksik ve Fazla Eşit Sıfırlandı (GİB Sorgusu Yok)"
-                        ex_idx += 1
                         fa_idx += 1
-                    elif ex["Kalan"] <= 0.005:
-                        ex["Kalan"] = 0.0
-                        durum = "Eksik Sıfırlandı (GİB Sorgusu Yok)"
-                        ex_idx += 1
-                    else:
-                        fa["Kalan"] = 0.0
-                        durum = "Fazla Sıfırlandı — Eksik Devam Ediyor (GİB Sorgusu Yok)"
-                        fa_idx += 1
-                else:
-                    durum_kutusu.info(
-                        f"🔄 Adım {adim}: {ex['GB NO']} ({ex_kalan:.2f} TL) için GİB gecikme zammı sorgulanıyor..."
-                    )
-                    faiz_tam, page = _hm.gecikme_hesapla(
-                        context, page, tmp_dir, ref_state, ex_kalan, ex_tarih, fa_tarih
-                    )
-                    toplam_ihtiyac = round(ex_kalan + faiz_tam, 2)
+                        continue
 
-                    if toplam_ihtiyac <= fa_kalan:
-                        ana_para = ex_kalan
-                        faiz = faiz_tam
-                        fazladan_dusulen = toplam_ihtiyac
-                        ex["Kalan"] = 0.0
-                        fa["Kalan"] = round(fa_kalan - toplam_ihtiyac, 2)
-                        durum = "Eksik Sıfırlandı (Tam Karşılama)"
-                        ex_idx += 1
+                    adim += 1
+                    ex_kalan = round(ex["Kalan"], 2)
+                    fa_kalan = round(fa["Kalan"], 2)
+                    fa_tarih = fa["Tarih"]
+                    ex_tarih = ex["Tarih"]
+
+                    if fa_tarih <= ex_tarih:
+                        mahsup_tutar = round(min(ex_kalan, fa_kalan), 2)
+                        ana_para = mahsup_tutar
+                        faiz = 0.0
+                        fazladan_dusulen = mahsup_tutar
+
+                        ex["Kalan"] = round(ex_kalan - mahsup_tutar, 2)
+                        fa["Kalan"] = round(fa_kalan - mahsup_tutar, 2)
+
+                        if ex["Kalan"] <= 0.005 and fa["Kalan"] <= 0.005:
+                            ex["Kalan"] = 0.0
+                            fa["Kalan"] = 0.0
+                            durum = "Eksik ve Fazla Eşit Sıfırlandı (GİB Sorgusu Yok)"
+                            ex_idx += 1
+                            fa_idx += 1
+                        elif ex["Kalan"] <= 0.005:
+                            ex["Kalan"] = 0.0
+                            durum = "Eksik Sıfırlandı (GİB Sorgusu Yok)"
+                            ex_idx += 1
+                        else:
+                            fa["Kalan"] = 0.0
+                            durum = "Fazla Sıfırlandı — Eksik Devam Ediyor (GİB Sorgusu Yok)"
+                            fa_idx += 1
                     else:
                         durum_kutusu.info(
-                            f"🔄 Adım {adim}: Fazla yetersiz ({fa_kalan:.2f} TL). Ters çözüm ile ana para bulunuyor..."
+                            f"🔄 Adım {adim}: {ex['GB NO']} ({ex_kalan:.2f} TL) için GİB gecikme zammı sorgulanıyor..."
                         )
-                        ana_para, faiz, page = _hm.anapara_ters_cozum(
-                            context, page, tmp_dir, ref_state, fa_kalan, ex_tarih, fa_tarih
+                        faiz_tam, page = _hm.gecikme_hesapla(
+                            context, page, tmp_dir, ref_state, ex_kalan, ex_tarih, fa_tarih
                         )
-                        fazladan_dusulen = fa_kalan
-                        ex["Kalan"] = round(max(ex_kalan - ana_para, 0.0), 2)
-                        fa["Kalan"] = 0.0
-                        durum = "Fazla Sıfırlandı (Eksik Devam Ediyor)"
-                        fa_idx += 1
+                        toplam_ihtiyac = round(ex_kalan + faiz_tam, 2)
 
-                islemler.append({
-                    "Adım": adim,
-                    "Eksik GB NO": ex["GB NO"],
-                    "Eksik Tarih": ex["Tarih"],
-                    "Fazla GB NO": fa["GB NO"],
-                    "Fazla Tarih": fa["Tarih"],
-                    "Eksik Önceki": ex_kalan,
-                    "Fazla Önceki": fa_kalan,
-                    "Mahsup Ana Para": ana_para,
-                    "Faiz / Zam": faiz,
-                    "Fazladan Düşülen": fazladan_dusulen,
-                    "Eksik Kalan": ex["Kalan"],
-                    "Fazla Kalan": fa["Kalan"],
-                    "Durum": durum,
-                })
+                        if toplam_ihtiyac <= fa_kalan:
+                            ana_para = ex_kalan
+                            faiz = faiz_tam
+                            fazladan_dusulen = toplam_ihtiyac
+                            ex["Kalan"] = 0.0
+                            fa["Kalan"] = round(fa_kalan - toplam_ihtiyac, 2)
+                            durum = "Eksik Sıfırlandı (Tam Karşılama)"
+                            ex_idx += 1
+                        else:
+                            durum_kutusu.info(
+                                f"🔄 Adım {adim}: Fazla yetersiz ({fa_kalan:.2f} TL). Ters çözüm ile ana para bulunuyor..."
+                            )
+                            ana_para, faiz, page = _hm.anapara_ters_cozum(
+                                context, page, tmp_dir, ref_state, fa_kalan, ex_tarih, fa_tarih
+                            )
+                            fazladan_dusulen = fa_kalan
+                            ex["Kalan"] = round(max(ex_kalan - ana_para, 0.0), 2)
+                            fa["Kalan"] = 0.0
+                            durum = "Fazla Sıfırlandı (Eksik Devam Ediyor)"
+                            fa_idx += 1
 
-            browser.close()
+                    islemler.append({
+                        "Adım": adim,
+                        "Eksik GB NO": ex["GB NO"],
+                        "Eksik Tarih": str(ex["Tarih"]),
+                        "Fazla GB NO": fa["GB NO"],
+                        "Fazla Tarih": str(fa["Tarih"]),
+                        "Eksik Önceki": ex_kalan,
+                        "Fazla Önceki": fa_kalan,
+                        "Mahsup Ana Para": ana_para,
+                        "Faiz / Zam": faiz,
+                        "Fazladan Düşülen": fazladan_dusulen,
+                        "Eksik Kalan": ex["Kalan"],
+                        "Fazla Kalan": fa["Kalan"],
+                        "Durum": durum,
+                    })
+                    st.session_state["son_paket"] = excel_paketi_olustur(
+                        islemler, eksikler, fazlalar, adim, ref_state["ref_cache"]
+                    )
+            finally:
+                browser.close()
 
         durum_kutusu.success(
-            f"✅ Mahsup tamamlandı (Toplam {ref_state['sorgu_sayisi']} GİB sorgusu)."
+            f"✅ Mahsup tamamlandı (Toplam {adim} adım, {ref_state['sorgu_sayisi']} yeni GİB sorgusu)."
         )
+
+        paket_bytes = excel_paketi_olustur(
+            islemler, eksikler, fazlalar, adim, ref_state["ref_cache"]
+        )
+        st.session_state["son_paket"] = paket_bytes
 
         islem_df = pd.DataFrame(islemler)
         ozet_df = pd.DataFrame(
@@ -240,15 +354,22 @@ if st.button("Mahsup Yap", type="primary"):
         st.subheader("Beyanname Kalan Özeti")
         st.dataframe(ozet_df, use_container_width=True)
 
-        cikti = io.BytesIO()
-        with pd.ExcelWriter(cikti, engine="openpyxl") as writer:
-            islem_df.to_excel(writer, sheet_name="Mahsup_Adimlari", index=False)
-            ozet_df.to_excel(writer, sheet_name="Kalan_Ozet", index=False)
         st.download_button(
             "Excel Olarak İndir (.xlsx)",
-            data=cikti.getvalue(),
+            data=paket_bytes,
             file_name="eksik_oncelikli_mahsup.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
     except Exception as e:
-        st.error(f"Hata: {e}")
+        st.error(f"Hata (Adım {adim}): {e}")
+        if "son_paket" in st.session_state:
+            st.warning(
+                "O ana kadarki kayıt korundu. Aşağıdaki dosyayı indirip 'Devam İşlemi' ile yükleyin."
+            )
+            st.download_button(
+                "Kısmi Devam Dosyasını İndir (.xlsx)",
+                data=st.session_state["son_paket"],
+                file_name=f"kismi_mahsup_adim_{adim}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                key="kismi_indirme_butonu",
+            )

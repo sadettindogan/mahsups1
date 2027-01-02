@@ -10,10 +10,9 @@ import hesap_motoru as _hm
 st.set_page_config(page_title="Eksik Öncelikli Mahsup Motoru", layout="wide")
 st.title("Eksik Öncelikli GB Mahsup Motoru")
 
-varsayilan_yon = st.radio(
-    "İşaretsiz 'Fark' sütunu",
-    ["Eksik (-)", "Fazla (+)"],
-    horizontal=True,
+st.warning(
+    "Uyarı:eksik ödeme önünde - işareti olacak şekilde, fazla ödemeye işaret olmadan girilmeli."
+    "Tutar verisi nokta (.) olmadan ondalık virgülle ve iki ondalık olacak şekilde girilmelidir."
 )
 
 varsayilan_metin = (
@@ -35,9 +34,9 @@ def parse_tr_float(val) -> float:
     if isinstance(val, (int, float)):
         return float(val)
     s = str(val).strip().replace(" ", "")
-    if "," in s and "." in s:
-        s = s.replace(".", "").replace(",", ".")
-    elif "," in s:
+    if "." in s:
+        raise ValueError(f"Tutar nokta (.) içeremez: {val}")
+    if "," in s:
         s = s.replace(",", ".")
     return float(s)
 
@@ -53,7 +52,7 @@ def parse_tr_date(val) -> date:
     raise ValueError(f"Tarih okunamadı: {val}")
 
 
-def tablo_ayristir(text: str, eksik_varsayilan: bool) -> pd.DataFrame:
+def tablo_ayristir(text: str) -> pd.DataFrame:
     df = pd.read_csv(io.StringIO(text), sep="\t", header=None, dtype=str)
     if df.shape[1] < 4:
         raise ValueError("En az 4 sütun gerekli: TS, GB NO, GB TARİH, Fark")
@@ -61,16 +60,12 @@ def tablo_ayristir(text: str, eksik_varsayilan: bool) -> pd.DataFrame:
     df.columns = ["TS", "GB NO", "GB TARİH", "Fark"]
     df["Tarih"] = df["GB TARİH"].apply(parse_tr_date)
     df["Fark_Sayi"] = df["Fark"].apply(parse_tr_float)
-
-    has_sign = any(str(v).strip().startswith(("+", "-")) for v in df["Fark"])
-    if not has_sign and eksik_varsayilan:
-        df["Fark_Sayi"] = -df["Fark_Sayi"].abs()
     return df
 
 
 if st.button("Mahsup Yap", type="primary"):
     try:
-        df = tablo_ayristir(raw_text, varsayilan_yon == "Eksik (-)")
+        df = tablo_ayristir(raw_text)
 
         eksikler = [
             {

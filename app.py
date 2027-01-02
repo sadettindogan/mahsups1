@@ -50,11 +50,25 @@ def parse_tr_date(val) -> date:
 
 
 def tablo_ayristir(text: str) -> pd.DataFrame:
-    df = pd.read_csv(io.StringIO(text), sep="\t", header=None, dtype=str)
+    df = pd.read_csv(
+        io.StringIO(text),
+        sep="\t",
+        header=None,
+        dtype=str,
+        skip_blank_lines=True,
+    )
+    df = df.dropna(how="all").reset_index(drop=True)
     if df.shape[1] < 4:
         raise ValueError("En az 4 sütun gerekli: TS, GB NO, GB TARİH, Fark")
     df = df.iloc[:, :4].copy()
+
+    ilk_satir = [str(x).strip().upper() for x in df.iloc[0]]
+    if "TARİH" in ilk_satir[2] or "TARIH" in ilk_satir[2] or "FARK" in ilk_satir[3]:
+        df = df.iloc[1:].reset_index(drop=True)
+
     df.columns = ["TS", "GB NO", "GB TARİH", "Fark"]
+    df["TS"] = df["TS"].fillna("").astype(str).str.strip()
+    df["GB NO"] = df["GB NO"].fillna("").astype(str).str.strip()
     df["Tarih"] = df["GB TARİH"].apply(parse_tr_date)
     df["Fark_Sayi"] = df["Fark"].apply(parse_tr_float)
     return df
@@ -89,12 +103,8 @@ def excel_paketi_olustur(islemler, eksikler, fazlalar, adim, ref_cache) -> bytes
         "adim": adim,
         "ref_cache": ref_cache,
         "islemler": islemler,
-        "eksikler": [
-            {**x, "Tarih": str(x["Tarih"])} for x in eksikler
-        ],
-        "fazlalar": [
-            {**x, "Tarih": str(x["Tarih"])} for x in fazlalar
-        ],
+        "eksikler": [{**x, "Tarih": str(x["Tarih"])} for x in eksikler],
+        "fazlalar": [{**x, "Tarih": str(x["Tarih"])} for x in fazlalar],
     }
     durum_df = pd.DataFrame([{"paket_json": json.dumps(paket, ensure_ascii=False)}])
 

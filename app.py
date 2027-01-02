@@ -74,8 +74,59 @@ def tablo_ayristir(text: str) -> pd.DataFrame:
     return df
 
 
+def _json_icin_temizle(obj):
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            if isinstance(k, tuple):
+                key_str = "__tuple__:" + json.dumps(
+                    [_json_icin_temizle(x) for x in k], ensure_ascii=False
+                )
+            else:
+                key_str = str(k)
+            out[key_str] = _json_icin_temizle(v)
+        return out
+    if isinstance(obj, list):
+        return [_json_icin_temizle(x) for x in obj]
+    if isinstance(obj, tuple):
+        return [_json_icin_temizle(x) for x in obj]
+    if isinstance(obj, (date, datetime)):
+        return obj.isoformat()
+    return obj
+
+
+def _cache_geri_yukle(obj):
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            if isinstance(k, str) and k.startswith("__tuple__:"):
+                key = tuple(_cache_geri_yukle(x) for x in json.loads(k[len("__tuple__:"):]))
+            else:
+                key = k
+            out[key] = _cache_geri_yukle(v)
+        return out
+    if isinstance(obj, list):
+        return [_cache_geri_yukle(x) for x in obj]
+    return obj
+
+
 def excel_paketi_olustur(islemler, eksikler, fazlalar, adim, ref_cache) -> bytes:
-    islem_df = pd.DataFrame(islemler)
+    islem_kolonlari = [
+        "Adım",
+        "Eksik GB NO",
+        "Eksik Tarih",
+        "Fazla GB NO",
+        "Fazla Tarih",
+        "Eksik Önceki",
+        "Fazla Önceki",
+        "Mahsup Ana Para",
+        "Faiz / Zam",
+        "Fazladan Düşülen",
+        "Eksik Kalan",
+        "Fazla Kalan",
+        "Durum",
+    ]
+    islem_df = pd.DataFrame(islemler, columns=islem_kolonlari)
     ozet_df = pd.DataFrame(
         [
             {
@@ -101,8 +152,8 @@ def excel_paketi_olustur(islemler, eksikler, fazlalar, adim, ref_cache) -> bytes
 
     paket = {
         "adim": adim,
-        "ref_cache": ref_cache,
-        "islemler": islemler,
+        "ref_cache": _json_icin_temizle(ref_cache),
+        "islemler": _json_icin_temizle(islemler),
         "eksikler": [{**x, "Tarih": str(x["Tarih"])} for x in eksikler],
         "fazlalar": [{**x, "Tarih": str(x["Tarih"])} for x in fazlalar],
     }
@@ -131,12 +182,13 @@ def excel_paketi_yukle(uploaded_file):
         {**x, "Tarih": date.fromisoformat(str(x["Tarih"])[:10])}
         for x in paket["fazlalar"]
     ]
+    ref_cache = _cache_geri_yukle(paket.get("ref_cache", {}))
     return (
         paket.get("islemler", []),
         eksikler,
         fazlalar,
         int(paket.get("adim", 0)),
-        paket.get("ref_cache", {}),
+        ref_cache,
     )
 
 

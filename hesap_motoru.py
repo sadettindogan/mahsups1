@@ -3,12 +3,16 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import date
 from openpyxl import load_workbook
+from playwright.sync_api import sync_playwright
 
 GIB_URL = "https://dijital.gib.gov.tr/hesaplamalar/GecikmeZamVeFaizHesaplama"
 TARIH_TAM_PATTERN = re.compile(r"^(\d{1,2})[./](\d{1,2})[./](\d{4})$")
+
+_VARSAYILAN_STATE = {"sorgu_sayisi": 0, "ref_cache": {}}
 
 
 def chromium_yolu_bul():
@@ -153,11 +157,13 @@ def _formu_sifirla(page):
         time.sleep(0.35)
 
 
-def gib_grup_sorgu(page, tmp_dir: str, kalemler: list[tuple[float, date, date]], etiket: str = "grup", reset_yap: bool = True):
-    """
-    kalemler: [(miktar, vade, odeme), ...] (en fazla 25 satır)
-    Döndürür: [zam_0, zam_1, ...]
-    """
+def gib_grup_sorgu(
+    page,
+    tmp_dir: str,
+    kalemler: list[tuple[float, date, date]],
+    etiket: str = "grup",
+    reset_yap: bool = True,
+):
     if reset_yap:
         _formu_sifirla(page)
 
@@ -237,90 +243,71 @@ def gib_sorgu_kurtarmali(context, page, tmp_dir, kalemler, etiket, ilk_mi=False)
     return [0.0] * len(kalemler), page, son_hata
 
 
-def gecikme_hesapla(context, page, tmp_dir, ref_state, ana_para: float, vade: date, odeme: date):
-    ilk_mi = ref_state["sorgu_sayisi"] == 0
-    sonuclar, page, err = gib_sorgu_kurtarmali(
-        context,
-        page,
-        tmp_dir,
-        [(ana_para, vade, odeme)],
-        f"gz_{ref_state['sorgu_sayisi']}",
-        ilk_mi=ilk_mi,
+def _playwright_baslat():
+    p = sync_playwright().start()
+    launch_kwargs = dict(
+        headless=True,
+        args=[
+            "--no-sandbox",
+            "--disable-dev-shm-usage",
+            "--disable-blink-features=AutomationControlled",
+        ],
     )
-    ref_state["sorgu_sayisi"] += 1
-    if err is not None:
-        raise RuntimeError(f"GİB gecikme zammı sorgusu başarısız: {err}")
-    return round(sonuclar[0], 2), page
+    exe_path = chromium_yolu_bul()
+    if exe_path:
+        launch_kwargs["executable_path"] = exe_path
+    browser = p.chromium.launch(**launch_kwargs)
+    context = browser.new_context(accept_downloads=True)
+    page = gib_sayfa_ac(context)
+    return p, browser, context, page
 
 
-def anapara_ters_cozum(
-    context,
-    page,
-    tmp_dir,
-    ref_state,
-    hedef_toplam: float,
-    vade: date,
-    odeme: date,
-    max_eksik: float = 1.0,
-):
-    vade_s, odeme_s = tarih_str(vade), tarih_str(odeme)
-    ref_key = (vade_s, odeme_s)
-    ref_miktar = 1000.0
-
-    if ref_key in ref_state["ref_cache"]:
-        ref_zam = ref_state["ref_cache"][ref_key]
-    else:
+def gecikme_hesapla(*args, **kwargs):
+    # Yeni imza: (context, page, tmp_dir, ref_state, ana_para, vade, odeme)
+    if len(args) == 7:
+        context, page, tmp_dir, ref_state, ana_para, vade, odeme = args
         ilk_mi = ref_state["sorgu_sayisi"] == 0
-        res, page, ref_err = gib_sorgu_kurtarmali(
+        sonuclar, page, err = gib_sorgu_kurtarmali(
             context,
             page,
             tmp_dir,
-            [(ref_miktar, vade, odeme)],
-            "ref",
-            ilk_mi=ilk_mi,
-        )
-        ref_state["sorgu_sayisi"] += 1
-        if ref_err is not None:
-            raise RuntimeError(f"GİB referans sorgusu başarısız: {ref_err}")
-        ref_zam = res[0]
-        ref_state["ref_cache"][ref_key] = ref_zam
-
-    ref_toplam = ref_miktar + ref_zam
-    if ref_toplam <= 0:
-        return round(hedef_toplam, 2), 0.0, page
-
-    tahmin = math.floor(((hedef_toplam * ref_miktar) / ref_toplam) * 100) / 100
-    alt_sinir = hedef_toplam - max_eksik
-    en_iyi = None
-
-    for adim in range(1, 7):
-        ilk_mi = ref_state["sorgu_sayisi"] == 0
-        res, page, err = gib_sorgu_kurtarmali(
-            context,
-            page,
-            tmp_dir,
-            [(tahmin, vade, odeme)],
-            f"ap_{adim}",
+            [(ana_para, vade, odeme)],
+            f"gz_{ref_state['sorgu_sayisi']}",
             ilk_mi=ilk_mi,
         )
         ref_state["sorgu_sayisi"] += 1
         if err is not None:
-            continue
+            raise RuntimeError(f"GİB gecikme zammı sorgusu başarısız: {err}")
+        return round(sonuclar[0], 2), page
 
-        zam = res[0]
-        toplam = round(tahmin + zam, 2)
-        if toplam <= hedef_toplam and (en_iyi is None or toplam > en_iyi[2]):
-            en_iyi = (tahmin, zam, toplam)
-        if alt_sinir <= toplam <= hedef_toplam:
-            en_iyi = (tahmin, zam, toplam)
-            break
+    # Eski/kısa imza: (ana_para, vade, odeme)
+    if len(args) == 3:
+        ana_para, vade, odeme = args
+        tmp_dir = tempfile.mkdtemp()
+        p, browser, context, page = _playwright_baslat()
+        try:
+            zam, _ = gecikme_hesapla(
+                context, page, tmp_dir, _VARSAYILAN_STATE, ana_para, vade, odeme
+            )
+            return zam
+        finally:
+            try:
+                browser.close()
+                p.stop()
+            except Exception:
+                pass
 
-        fark = hedef_toplam - toplam
-        duzeltme = (fark / ref_toplam) * ref_miktar
-        if abs(duzeltme) < 0.01:
-            duzeltme = -0.01 if toplam > hedef_toplam else 0.01
-        tahmin = max(0.0, round(tahmin + duzeltme, 2))
+    raise TypeError("gecikme_hesapla beklenen argümanlarla çağrılmadı.")
 
-    if en_iyi is None:
-        return round(tahmin, 2), 0.0, page
-    return round(en_iyi[0], 2), round(en_iyi[1], 2), page
+
+def anapara_ters_cozum(*args, **kwargs):
+    # Yeni imza: (context, page, tmp_dir, ref_state, hedef_toplam, vade, odeme[, max_eksik])
+    if len(args) in (7, 8):
+        context, page, tmp_dir, ref_state, hedef_toplam, vade, odeme = args[:7]
+        max_eksik = args[7] if len(args) == 8 else float(kwargs.get("max_eksik", 1.0))
+
+        vade_s, odeme_s = tarih_str(vade), tarih_str(odeme)
+        ref_key = (vade_s, odeme_s)
+        ref_miktar = 1000.0
+
+        if ref_key in ref_

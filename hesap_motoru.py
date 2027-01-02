@@ -11,7 +11,7 @@ from playwright.sync_api import sync_playwright
 
 GIB_URL = "https://dijital.gib.gov.tr/hesaplamalar/GecikmeZamVeFaizHesaplama"
 TARIH_TAM_PATTERN = re.compile(r"^(\d{1,2})[./](\d{1,2})[./](\d{4})$")
-PDF_BUTTON_TIMEOUT_MS = int(os.environ.get("GIB_PDF_TIMEOUT_MS", "25000"))
+PDF_BUTTON_TIMEOUT_MS = int(os.environ.get("GIB_PDF_TIMEOUT_MS", "35000"))
 
 RATE_LIMIT_IFADELERI = (
     "servis istek limiti",
@@ -95,7 +95,7 @@ def parse_gib_sayi(val) -> float:
         return 0.0
     if isinstance(val, (int, float)):
         return float(val)
-    s = str(val).strip().replace(" ", "")
+    s = str(val).strip().replace("TL", "").replace("₺", "").replace("\xa0", "").replace(" ", "")
     if "," in s and "." in s:
         s = s.replace(".", "").replace(",", ".")
     elif "," in s:
@@ -111,18 +111,22 @@ def gib_sayfa_ac(context, eski_page=None):
             pass
     page = context.new_page()
     page.set_default_timeout(25000)
-    page.goto(GIB_URL, wait_until="domcontentloaded", timeout=40000)
+    page.goto(GIB_URL, wait_until="domcontentloaded", timeout=45000)
     try:
         page.wait_for_load_state("networkidle", timeout=20000)
     except Exception:
         pass
-    page.wait_for_selector("#odenecekMiktar1", state="visible", timeout=25000)
+    page.wait_for_selector("input[id^='odenecekMiktar']", state="visible", timeout=25000)
     time.sleep(0.5)
     return page
 
 
+def _miktar_inputlari(page):
+    return page.query_selector_all("input[id^='odenecekMiktar']")
+
+
 def _satir_sayisi(page) -> int:
-    return len(page.query_selector_all("input[id^='odenecekMiktar']"))
+    return len(_miktar_inputlari(page))
 
 
 def _yeni_satir_ekle(page) -> bool:
@@ -146,10 +150,12 @@ def _dropdown_sec(page, form_index: int):
     dropdown_id = f"gecikmeTipi{form_index}"
     mevcut = page.query_selector(f"input[name='{dropdown_id}']")
     if mevcut:
-        mevcut_deger = mevcut.get_attribute("value") or ""
-        if "Gecikme Zammı" in mevcut_deger or "gecikmezammi" in mevcut_deger.lower():
+        mevcut_deger = (mevcut.get_attribute("value") or "").lower()
+        if "gecikme" in mevcut_deger or "zam" in mevcut_deger:
             return
-    dropdown_div = page.wait_for_selector(f"#{dropdown_id}", timeout=8000)
+    dropdown_div = page.query_selector(f"#{dropdown_id}")
+    if not dropdown_div:
+        return
     dropdown_div.scroll_into_view_if_needed()
     dropdown_div.click()
     time.sleep(0.35)
@@ -168,7 +174,7 @@ def _formu_sifirla(page):
     reset_btn = page.query_selector("#reset")
     if reset_btn and reset_btn.is_visible():
         reset_btn.click()
-        page.wait_for_selector("#odenecekMiktar1", timeout=15000)
+        page.wait_for_selector("input[id^='odenecekMiktar']", timeout=15000)
         time.sleep(0.35)
 
 
@@ -212,8 +218,41 @@ def _pdf_butonunu_bekle(page, timeout_ms: int = PDF_BUTTON_TIMEOUT_MS):
         time.sleep(0.4)
     ek_not = f" (Son uyarı: {son_uyari})" if son_uyari else ""
     raise RuntimeError(
-        f"Timeout {timeout_ms}ms exceeded waiting for #exportPdfButton:enabled{ek_not}"
+        f"[BEKLEME] #exportPdfButton aktif olmadı ({timeout_ms}ms){ek_not}"
     )
+
+
+def _excel_zam_oku(excel_yolu: str, adet: int) -> list[float]:
+    wb = load_workbook(excel_yolu, data_only=True)
+    ws = wb.active
+    rows = list(ws.iter_rows(values_only=True))
+    if not rows:
+        raise RuntimeError("[EXCEL] İndirilen Excel boş.")
+
+    header_idx = None
+    zam_col = None
+    for r_i, row in enumerate(rows[:8]):
+        for c_i, val in enumerate(row):
+            txt = str(val or "").lower()
+            if "gecikme" in txt or "zam" in txt or "faiz" in txt:
+                header_idx = r_i
+                zam_col = c_i
+                break
+        if header_idx is not None:
+            break
+
+    if header_idx is not None and zam_col is not None:
+        sonuclar = []
+        for i in range(adet):
+            satir = rows[header_idx + 1 + i]
+            sonuclar.append(round(parse_gib_sayi(satir[zam_col]), 2))
+        return sonuclar
+
+    # GİB klasik şablon fallback (G3, G4...)
+    sonuclar = []
+    for i in range(adet):
+        sonuclar.append(round(parse_gib_sayi(ws[f"G{3 + i}"].value), 2))
+    return sonuclar
 
 
 def gib_grup_sorgu(
@@ -227,22 +266,32 @@ def gib_grup_sorgu(
         _formu_sifirla(page)
 
     for idx, (miktar, vade, odeme) in enumerate(kalemler):
-        form_index = _satir_sayisi(page)
+        inputs = _miktar_inputlari(page)
+        if not inputs:
+            raise RuntimeError("[FORM] Miktar alanı bulunamadı.")
+        inp_miktar = inputs[-1] if idx > 0 else inputs[0]
+        inp_id = inp_miktar.get_attribute("id") or ""
+        m_idx = re.search(r"(\d+)$", inp_id)
+        form_index = int(m_idx.group(1)) if m_idx else (idx + 1)
+
         if idx == 0:
             _dropdown_sec(page, form_index)
 
-        inp_miktar = page.wait_for_selector(f"#odenecekMiktar{form_index}", timeout=15000)
         inp_miktar.click()
         inp_miktar.fill("")
         inp_miktar.fill(miktar_tr_str(miktar))
 
-        inp_vade = page.wait_for_selector(f"#vadeTarihi{form_index}", timeout=15000)
+        inp_vade = page.locator(f"#vadeTarihi{form_index}, input[id^='vadeTarihi']").nth(
+            0 if idx == 0 else -1
+        )
         inp_vade.click()
         inp_vade.fill("")
         inp_vade.fill(tarih_str(vade))
         page.keyboard.press("Escape")
 
-        inp_odeme = page.wait_for_selector(f"#odemeTarihi{form_index}", timeout=15000)
+        inp_odeme = page.locator(f"#odemeTarihi{form_index}, input[id^='odemeTarihi']").nth(
+            0 if idx == 0 else -1
+        )
         inp_odeme.click()
         inp_odeme.fill("")
         inp_odeme.fill(tarih_str(odeme))
@@ -250,7 +299,7 @@ def gib_grup_sorgu(
 
         if idx < len(kalemler) - 1:
             if not _yeni_satir_ekle(page):
-                raise RuntimeError("GİB formunda yeni satır eklenemedi.")
+                raise RuntimeError("[FORM] GİB formunda yeni satır eklenemedi.")
 
     page.wait_for_selector("#submit:enabled", timeout=15000)
     page.click("#submit")
@@ -259,26 +308,21 @@ def gib_grup_sorgu(
 
     stamp = int(time.time() * 1000)
     excel_yolu = os.path.join(tmp_dir, f"{etiket}_{stamp}.xlsx")
-    sonuclar = []
-
     try:
         with page.expect_download(timeout=60000) as xl_info:
             page.get_by_text("Excel'e Aktar").click()
         xl_info.value.save_as(excel_yolu)
-
-        wb = load_workbook(excel_yolu, data_only=True)
-        ws = wb.active
-        for i in range(len(kalemler)):
-            sonuclar.append(round(parse_gib_sayi(ws[f"G{3 + i}"].value), 2))
+        return _excel_zam_oku(excel_yolu, len(kalemler))
+    except GibRateLimitError:
+        raise
+    except Exception as e:
+        raise RuntimeError(f"[EXCEL_AKTAR] {type(e).__name__}: {e}") from e
     finally:
         if os.path.exists(excel_yolu):
             try:
                 os.remove(excel_yolu)
             except Exception:
                 pass
-
-    time.sleep(0.4)
-    return sonuclar
 
 
 def gib_sorgu_kurtarmali(context, page, tmp_dir, kalemler, etiket, ilk_mi=False):
@@ -296,13 +340,13 @@ def gib_sorgu_kurtarmali(context, page, tmp_dir, kalemler, etiket, ilk_mi=False)
         except GibRateLimitError:
             raise
         except Exception as e:
-            son_hata = str(e)
+            son_hata = f"{type(e).__name__}: {e}"
             if any(k in son_hata.lower() for k in RATE_LIMIT_IFADELERI):
                 raise GibRateLimitError(son_hata) from e
             try:
                 page = gib_sayfa_ac(context, page)
             except Exception as e2:
-                son_hata = str(e2)
+                son_hata = f"{son_hata} | sayfa_ac: {type(e2).__name__}: {e2}"
     return [0.0] * len(kalemler), page, son_hata
 
 

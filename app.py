@@ -1,32 +1,34 @@
-from dataclasses import dataclass
 from datetime import date, datetime
 import io
 import pandas as pd
 import streamlit as st
 
 st.set_page_config(page_title="Mahsup Motoru", layout="wide")
-st.title("GB Mahsup, Gecikme Zammı ve Ana Para Uygulaması")
+st.title("GB Mahsup, Ters Çözüm Ana Para ve Gecikme Zammı Uygulaması")
 
 GECIKME_URL = "https://gecikme1.streamlit.app/"
 ANAPARA_URL = "https://anapara.streamlit.app/"
 
-with st.expander("Hesaplama Parametreleri ve Kural", expanded=True):
+with st.expander("Hesaplama Ayarları", expanded=True):
     col1, col2, col3 = st.columns(3)
     varsayilan_yon = col1.radio(
-        "İşaretsiz 'Fark' sütunu nasıl okunsun?",
+        "İşaretsiz 'Fark' sütunu",
         ["Eksik (-)", "Fazla (+)"],
-        help="Kopyala-yapıştırda yazı rengi gelmezse varsayılan yönü seçin.",
+        help="Kopyala-yapıştırda renk bilgisi gelmezse yönü seçin.",
     )
-    esik_tutar = col2.number_input(
-        "Küçük tutar / Ana Para eşiği (TL)",
+    eksik_dusum_kurali = col2.selectbox(
+        "Eksik kalemden düşülecek tutar",
+        ["Ana Para", "Fazla Tutarı (Tamamı)"],
+        help="Fazlalığı sıfırlarken eksik beyannamenin kalanından ana para mı yoksa fazla tutar mı düşülsün?",
+    )
+    aylik_oran = col3.number_input(
+        "Varsayılan aylık oran (yer tutucu)",
         min_value=0.0,
-        value=250.0,
-        step=50.0,
-        help="Parçalı mahsupta bu eşiğin altındaki kalemlerde ana para moduna geçmek için.",
-    )
-    mod_kurali = col3.selectbox(
-        "Eksik < Fazla tarihinde hesaplama",
-        ["Otomatik (Eşiğe göre Gecikme Zammı / Ana Para)", "Sadece Gecikme Zammı", "Sadece Ana Para"],
+        max_value=1.0,
+        value=0.045,
+        step=0.005,
+        format="%.4f",
+        help="Gerçek hesap fonksiyonunu bağlayana kadar ikili arama (bisection) için kullanılır.",
     )
 
 varsayilan_metin = (
@@ -43,6 +45,7 @@ raw_text = st.text_area(
     height=180,
 )
 
+
 def parse_tr_float(val) -> float:
     if isinstance(val, (int, float)):
         return float(val)
@@ -52,6 +55,7 @@ def parse_tr_float(val) -> float:
     elif "," in s:
         s = s.replace(",", ".")
     return float(s)
+
 
 def parse_tr_date(val) -> date:
     if isinstance(val, (datetime, date)):
@@ -63,30 +67,42 @@ def parse_tr_date(val) -> date:
             pass
     raise ValueError(f"Tarih okunamadı: {val}")
 
-def hesapla_kalem(tutar: float, vade_tarihi: date, mahsup_tarihi: date, mod: str, esik: float) -> tuple[str, float, str]:
-    """
-    Gerçek kullanımda gecikme1 / anapara repolarındaki hesap fonksiyonunu
-    veya önbellekli (SQLite/JSON) servis sonucunu buraya bağlayın.
-    """
-    gun = max((mahsup_tarihi - vade_tarihi).days, 0)
-    if gun == 0:
-        return "Yok", 0.0, "-"
 
-    if mod == "Sadece Ana Para":
-        tur, kaynak = "Ana Para", ANAPARA_URL
-    elif mod == "Sadece Gecikme Zammı":
-        tur, kaynak = "Gecikme Zammı", GECIKME_URL
-    else:
-        # Örnek kural: çok küçük tutarlı/parçalı mahsuplarda ana para, diğerlerinde gecikme zammı
-        if tutar <= esik:
-            tur, kaynak = "Ana Para", ANAPARA_URL
+def hesapla_gecikme_zammi(ana_para: float, vade_tarihi: date, odeme_tarihi: date, oran: float) -> float:
+    """
+    Gerçek kullanımda gecikme1.streamlit.app hesap motoru ile değiştirin.
+    """
+    gun = max((odeme_tarihi - vade_tarihi).days, 0)
+    if gun == 0 or ana_para <= 0:
+        return 0.0
+    return round(ana_para * oran * (gun / 30.0), 2)
+
+
+def ters_cozum_anapara(
+    hedef_fazla: float, vade_tarihi: date, odeme_tarihi: date, oran: float
+) -> tuple[float, float]:
+    """
+    Fazlalığı sıfırlamak için ana_para + gecikme_zammi = hedef_fazla olacak
+    (ana_para, gecikme_zammi) çiftini ikili arama ile bulur.
+    Gerçek kullanımda anapara.streamlit.app ters çözüm fonksiyonu ile değiştirilebilir.
+    """
+    gun = max((odeme_tarihi - vade_tarihi).days, 0)
+    if gun == 0 or hedef_fazla <= 0:
+        return round(hedef_fazla, 2), 0.0
+
+    lo, hi = 0.0, hedef_fazla
+    for _ in range(60):
+        mid = (lo + hi) / 2.0
+        zam = hesapla_gecikme_zammi(mid, vade_tarihi, odeme_tarihi, oran)
+        if mid + zam > hedef_fazla:
+            hi = mid
         else:
-            tur, kaynak = "Gecikme Zammı", GECIKME_URL
+            lo = mid
 
-    # Yer tutucu oran (örnek); gerçek tutar için gecikme1 / anapara motorunu çağırın
-    oran = 0.045 if tur == "Gecikme Zammı" else 0.020
-    hesaplanan = round(tutar * oran * (gun / 30.0), 2)
-    return tur, hesaplanan, kaynak
+    ana_para = round(lo, 2)
+    gecikme_zammi = round(hedef_fazla - ana_para, 2)
+    return ana_para, gecikme_zammi
+
 
 def tablo_ayristir(text: str, eksik_varsayilan: bool) -> pd.DataFrame:
     df = pd.read_csv(io.StringIO(text), sep="\t", header=None, dtype=str)
@@ -97,10 +113,11 @@ def tablo_ayristir(text: str, eksik_varsayilan: bool) -> pd.DataFrame:
     df["Tarih"] = df["GB TARİH"].apply(parse_tr_date)
     df["Fark_Sayi"] = df["Fark"].apply(parse_tr_float)
 
-    # Kullanıcı açıkça -/+ vermediyse varsayılan yönü uygula
-    if not text.lstrip().startswith("-") and eksik_varsayilan and (df["Fark_Sayi"] > 0).all():
-        df["Fark_Sayi"] = -df["Fark_Sayi"]
+    has_sign = any(str(v).strip().startswith(("+", "-")) for v in df["Fark"])
+    if not has_sign and eksik_varsayilan:
+        df["Fark_Sayi"] = -df["Fark_Sayi"].abs()
     return df
+
 
 if st.button("Mahsup Yap", type="primary"):
     try:
@@ -111,8 +128,8 @@ if st.button("Mahsup Yap", type="primary"):
                 "TS": r["TS"],
                 "GB NO": r["GB NO"],
                 "Tarih": r["Tarih"],
-                "Kalan": round(abs(r["Fark_Sayi"]), 2),
                 "Ilk_Tutar": round(abs(r["Fark_Sayi"]), 2),
+                "Kalan": round(abs(r["Fark_Sayi"]), 2),
             }
             for _, r in df[df["Fark_Sayi"] < 0].sort_values("Tarih").iterrows()
         ]
@@ -121,66 +138,84 @@ if st.button("Mahsup Yap", type="primary"):
                 "TS": r["TS"],
                 "GB NO": r["GB NO"],
                 "Tarih": r["Tarih"],
-                "Kalan": round(r["Fark_Sayi"], 2),
                 "Ilk_Tutar": round(r["Fark_Sayi"], 2),
+                "Kalan": round(r["Fark_Sayi"], 2),
             }
             for _, r in df[df["Fark_Sayi"] > 0].sort_values("Tarih").iterrows()
         ]
 
         detay_satirlari = []
+        fazla_idx = 0
+
         for ex in eksikler:
-            for fa in fazlalar:
-                if ex["Kalan"] <= 0:
-                    break
+            while ex["Kalan"] > 0 and fazla_idx < len(fazlalar):
+                fa = fazlalar[fazla_idx]
                 if fa["Kalan"] <= 0:
+                    fazla_idx += 1
                     continue
 
-                mahsup_tutar = round(min(ex["Kalan"], fa["Kalan"]), 2)
-                if ex["Tarih"] < fa["Tarih"]:
-                    tur, tutar_ek, kaynak = hesapla_kalem(
-                        mahsup_tutar, ex["Tarih"], fa["Tarih"], mod_kurali, esik_tutar
-                    )
-                else:
-                    tur, tutar_ek, kaynak = "Tarih Eşit/Sonra (Yok)", 0.0, "-"
+                fazla_kullanilan = round(fa["Kalan"], 2)
 
-                ex["Kalan"] = round(ex["Kalan"] - mahsup_tutar, 2)
-                fa["Kalan"] = round(fa["Kalan"] - mahsup_tutar, 2)
+                if ex["Tarih"] < fa["Tarih"]:
+                    ana_para, gecikme_zammi = ters_cozum_anapara(
+                        fazla_kullanilan, ex["Tarih"], fa["Tarih"], aylik_oran
+                    )
+                    tur = "Ters Çözüm (Ana Para + Gecikme Zammı)"
+                    kaynak = f"{ANAPARA_URL} & {GECIKME_URL}"
+                else:
+                    ana_para = fazla_kullanilan
+                    gecikme_zammi = 0.0
+                    tur = "Tarih Eşit/Sonra (Zam Yok)"
+                    kaynak = "-"
+
+                dusulecek_eksik = ana_para if eksik_dusum_kurali == "Ana Para" else fazla_kullanilan
+                dusulecek_eksik = min(dusulecek_eksik, ex["Kalan"])
+
+                ex["Kalan"] = round(ex["Kalan"] - dusulecek_eksik, 2)
+                fa["Kalan"] = 0.0
+                fazla_idx += 1
 
                 detay_satirlari.append({
                     "Eksik GB NO": ex["GB NO"],
                     "Eksik Tarih": ex["Tarih"],
                     "Fazla GB NO": fa["GB NO"],
                     "Fazla Tarih": fa["Tarih"],
-                    "Mahsup Tutarı": mahsup_tutar,
-                    "Hesap Türü": tur,
-                    "Hesaplanan Tutar": tutar_ek,
+                    "Sıfırlanan Fazla": fazla_kullanilan,
+                    "Ana Para": ana_para,
+                    "Gecikme Zammı": gecikme_zammi,
+                    "Eksikten Düşülen": round(dusulecek_eksik, 2),
+                    "Eksik Kalan": ex["Kalan"],
+                    "Tür": tur,
                     "Kaynak": kaynak,
                 })
 
         detay_df = pd.DataFrame(detay_satirlari)
-        ozet_df = pd.DataFrame([
-            {
-                "GB NO": x["GB NO"],
-                "Tip": "Eksik",
-                "Tarih": x["Tarih"],
-                "İlk Tutar": x["Ilk_Tutar"],
-                "Mahsup Edilen": round(x["Ilk_Tutar"] - x["Kalan"], 2),
-                "Kalan": x["Kalan"],
-            }
-            for x in eksikler
-        ] + [
-            {
-                "GB NO": x["GB NO"],
-                "Tip": "Fazla",
-                "Tarih": x["Tarih"],
-                "İlk Tutar": x["Ilk_Tutar"],
-                "Mahsup Edilen": round(x["Ilk_Tutar"] - x["Kalan"], 2),
-                "Kalan": x["Kalan"],
-            }
-            for x in fazlalar
-        ])
+        ozet_df = pd.DataFrame(
+            [
+                {
+                    "GB NO": x["GB NO"],
+                    "Tip": "Eksik",
+                    "Tarih": x["Tarih"],
+                    "İlk Tutar": x["Ilk_Tutar"],
+                    "Mahsup Edilen": round(x["Ilk_Tutar"] - x["Kalan"], 2),
+                    "Kalan": x["Kalan"],
+                }
+                for x in eksikler
+            ]
+            + [
+                {
+                    "GB NO": x["GB NO"],
+                    "Tip": "Fazla",
+                    "Tarih": x["Tarih"],
+                    "İlk Tutar": x["Ilk_Tutar"],
+                    "Mahsup Edilen": round(x["Ilk_Tutar"] - x["Kalan"], 2),
+                    "Kalan": x["Kalan"],
+                }
+                for x in fazlalar
+            ]
+        )
 
-        st.subheader("1. Hangi Beyannameden Ne Kadar Mahsup Yapıldı?")
+        st.subheader("1. Mahsup Detayı (Hangi Beyannameden Ne Kadar)")
         st.dataframe(detay_df, use_container_width=True)
 
         st.subheader("2. Beyanname Bazlı Kalan Özeti")

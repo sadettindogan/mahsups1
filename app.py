@@ -12,8 +12,9 @@ from playwright.sync_api import sync_playwright
 import hesap_motoru as _hm
 
 MAX_SATIR = 20
-CAGRI_TIMEOUT_SN = 45       # Tek GİB çağrısı için sert üst sınır
-MAX_DENEME = 2               # Toplam en fazla 2 deneme
+GECIKME_TIMEOUT_SN = 75       # Normal sorgu için sert üst sınır
+TERS_COZUM_TIMEOUT_SN = 150    # Ters çözüm için sert üst sınır
+MAX_DENEME = 1                 # Uzun beklemeyi önlemek için varsayılan deneme sayısı
 CHECKPOINT_DIR = os.path.join(tempfile.gettempdir(), "gb_mahsup_checkpoints")
 CHECKPOINT_PATH = os.path.join(CHECKPOINT_DIR, "son_paket.xlsx")
 
@@ -32,6 +33,35 @@ islem_tipi = st.radio(
     ["İlk İşlem", "Devam İşlemi"],
     horizontal=True,
 )
+
+with st.expander("Zaman Aşımı Ayarları"):
+    gecikme_timeout = int(
+        st.number_input(
+            "Normal sorgu sınırı (sn)",
+            min_value=30,
+            max_value=300,
+            value=GECIKME_TIMEOUT_SN,
+            step=15,
+        )
+    )
+    ters_timeout = int(
+        st.number_input(
+            "Ters çözüm sınırı (sn)",
+            min_value=45,
+            max_value=600,
+            value=TERS_COZUM_TIMEOUT_SN,
+            step=15,
+        )
+    )
+    max_deneme = int(
+        st.number_input(
+            "Adım başına maksimum deneme",
+            min_value=1,
+            max_value=3,
+            value=MAX_DENEME,
+            step=1,
+        )
+    )
 
 
 def parse_tr_float(val) -> float:
@@ -208,7 +238,11 @@ def son_paketi_getir():
         with open(CHECKPOINT_PATH, "rb") as f:
             data = f.read()
         st.session_state["son_paket"] = data
-        return data, st.session_state.get("son_adim", 0), st.session_state.get("duraklama_bilgisi")
+        return (
+            data,
+            st.session_state.get("son_adim", 0),
+            st.session_state.get("duraklama_bilgisi"),
+        )
     return None, 0, None
 
 
@@ -238,7 +272,14 @@ def excel_paketi_yukle(uploaded_file):
     )
 
 
-def gib_cagrisi_sert_timeout(fn, context, page, args, timeout_sn=CAGRI_TIMEOUT_SN, deneme=MAX_DENEME):
+def gib_cagrisi_sert_timeout(
+    fn,
+    context,
+    page,
+    args,
+    timeout_sn,
+    deneme=MAX_DENEME,
+):
     """Asılı kalan GİB çağrısında beklemeyi keser; sayfa bozulursa yeniler."""
     son_hata = None
     for deneme_no in range(1, deneme + 1):
@@ -337,7 +378,6 @@ if st.button(buton_etiketi, type="primary"):
             islemler, eksikler, fazlalar, adim, ref_cache, _ = excel_paketi_yukle(yuklenen_dosya)
             ref_state["ref_cache"] = ref_cache
 
-        # Başlangıçta bile en azından 0-adım paket hazır olsun
         paket_ilk = excel_paketi_olustur(islemler, eksikler, fazlalar, adim, ref_state["ref_cache"])
         checkpoint_kaydet(paket_ilk, adim)
 
@@ -429,13 +469,15 @@ if st.button(buton_etiketi, type="primary"):
                     else:
                         aktif_baglam["asama"] = "gecikme_hesapla"
                         durum_kutusu.info(
-                            f"🔄 Adım {siradaki_adim}: {ex['GB NO']} ({ex_kalan:.2f} TL) için GİB sorgulanıyor (max {CAGRI_TIMEOUT_SN} sn)..."
+                            f"🔄 Adım {siradaki_adim}: {ex['GB NO']} ({ex_kalan:.2f} TL) için GİB sorgulanıyor (max {gecikme_timeout} sn)..."
                         )
                         faiz_tam, page = gib_cagrisi_sert_timeout(
                             _hm.gecikme_hesapla,
                             context,
                             page,
                             (tmp_dir, ref_state, ex_kalan, ex_tarih, fa_tarih),
+                            timeout_sn=gecikme_timeout,
+                            deneme=max_deneme,
                         )
                         toplam_ihtiyac = round(ex_kalan + faiz_tam, 2)
 
@@ -450,13 +492,15 @@ if st.button(buton_etiketi, type="primary"):
                         else:
                             aktif_baglam["asama"] = "anapara_ters_cozum"
                             durum_kutusu.info(
-                                f"🔄 Adım {siradaki_adim}: Ters çözüm ile ana para bulunuyor (max {CAGRI_TIMEOUT_SN} sn)..."
+                                f"🔄 Adım {siradaki_adim}: Ters çözüm ile ana para bulunuyor (max {ters_timeout} sn)..."
                             )
                             ana_para, faiz, page = gib_cagrisi_sert_timeout(
                                 _hm.anapara_ters_cozum,
                                 context,
                                 page,
                                 (tmp_dir, ref_state, fa_kalan, ex_tarih, fa_tarih),
+                                timeout_sn=ters_timeout,
+                                deneme=max_deneme,
                             )
                             fazladan_dusulen = fa_kalan
                             ex["Kalan"] = round(max(ex_kalan - ana_para, 0.0), 2)
@@ -499,8 +543,34 @@ if st.button(buton_etiketi, type="primary"):
         checkpoint_kaydet(paket_bytes, adim, None)
         st.session_state["mahsup_tamamlandi"] = True
 
+        ozet_df = pd.DataFrame(
+            [
+                {
+                    "GB NO": x["GB NO"],
+                    "Tip": "Eksik",
+                    "Tarih": str(x["Tarih"]),
+                    "İlk Tutar": x["Ilk_Tutar"],
+                    "Kalan": x["Kalan"],
+                }
+                for x in eksikler
+            ]
+            + [
+                {
+                    "GB NO": x["GB NO"],
+                    "Tip": "Fazla",
+                    "Tarih": str(x["Tarih"]),
+                    "İlk Tutar": x["Ilk_Tutar"],
+                    "Kalan": x["Kalan"],
+                }
+                for x in fazlalar
+            ]
+        )
+
         st.subheader("Mahsup İşlemleri (Alt Alta)")
         st.dataframe(pd.DataFrame(islemler), use_container_width=True)
+
+        st.subheader("Beyanname Kalan Özeti")
+        st.dataframe(ozet_df, use_container_width=True)
 
         st.download_button(
             "Excel Olarak İndir (.xlsx)",

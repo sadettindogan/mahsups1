@@ -5,13 +5,17 @@ import pandas as pd
 import requests
 import streamlit as st
 
+try:
+    import hesap_motoru as _hm
+except ImportError:
+    _hm = None
+
 st.set_page_config(page_title="Eksik Öncelikli Mahsup Motoru", layout="wide")
 st.title("Eksik Öncelikli GB Mahsup Motoru")
 
 GECIKME_URL = "https://gecikme1.streamlit.app/"
 ANAPARA_URL = "https://anapara.streamlit.app/"
 
-# İsteğe bağlı: Streamlit Secrets veya ortam değişkeni ile API köprüsü tanımlanabilir
 GECIKME_API = st.secrets.get("GECIKME_API_URL", os.getenv("GECIKME_API_URL", "")).strip()
 ANAPARA_API = st.secrets.get("ANAPARA_API_URL", os.getenv("ANAPARA_API_URL", "")).strip()
 
@@ -19,7 +23,6 @@ varsayilan_yon = st.radio(
     "İşaretsiz 'Fark' sütunu",
     ["Eksik (-)", "Fazla (+)"],
     horizontal=True,
-    help="Kopyala-yapıştırda renk bilgisi gelmezse yönü seçin.",
 )
 
 varsayilan_metin = (
@@ -61,6 +64,12 @@ def parse_tr_date(val) -> date:
 
 @st.cache_data(show_spinner=False)
 def gecikme_hesapla_dis(ana_para: float, vade_iso: str, odeme_iso: str) -> float:
+    vade = date.fromisoformat(vade_iso)
+    odeme = date.fromisoformat(odeme_iso)
+
+    if _hm is not None and hasattr(_hm, "gecikme_hesapla"):
+        return float(_hm.gecikme_hesapla(ana_para, vade, odeme))
+
     if GECIKME_API:
         resp = requests.post(
             GECIKME_API,
@@ -68,17 +77,25 @@ def gecikme_hesapla_dis(ana_para: float, vade_iso: str, odeme_iso: str) -> float
             timeout=30,
         )
         resp.raise_for_status()
-        data = resp.json()
-        return float(data["gecikme_zammi"])
+        return float(resp.json()["gecikme_zammi"])
 
     raise RuntimeError(
-        f"Gecikme zammı servisine doğrudan API erişimi yok ({GECIKME_URL}). "
-        "Ortak hesaplama modülünü bağlayın veya GECIKME_API_URL tanımlayın."
+        f"Gecikme zammı motoru bağlı değil. Repoya 'hesap_motoru.py' ekleyin veya GECIKME_API_URL tanımlayın ({GECIKME_URL})."
     )
 
 
 @st.cache_data(show_spinner=False)
 def anapara_ters_cozum_dis(hedef_fazla: float, vade_iso: str, odeme_iso: str) -> tuple[float, float]:
+    vade = date.fromisoformat(vade_iso)
+    odeme = date.fromisoformat(odeme_iso)
+
+    if _hm is not None and hasattr(_hm, "anapara_ters_cozum"):
+        sonuc = _hm.anapara_ters_cozum(hedef_fazla, vade, odeme)
+        if isinstance(sonuc, tuple):
+            return float(sonuc[0]), float(sonuc[1])
+        ana_para = float(sonuc)
+        return ana_para, round(hedef_fazla - ana_para, 2)
+
     if ANAPARA_API:
         resp = requests.post(
             ANAPARA_API,
@@ -87,11 +104,11 @@ def anapara_ters_cozum_dis(hedef_fazla: float, vade_iso: str, odeme_iso: str) ->
         )
         resp.raise_for_status()
         data = resp.json()
-        return float(data["ana_para"]), float(data.get("gecikme_zammi", hedef_fazla - float(data["ana_para"])))
+        ana_para = float(data["ana_para"])
+        return ana_para, float(data.get("gecikme_zammi", hedef_fazla - ana_para))
 
     raise RuntimeError(
-        f"Ana para servisine doğrudan API erişimi yok ({ANAPARA_URL}). "
-        "Ortak hesaplama modülünü bağlayın veya ANAPARA_API_URL tanımlayın."
+        f"Ana para motoru bağlı değil. Repoya 'hesap_motoru.py' ekleyin veya ANAPARA_API_URL tanımlayın ({ANAPARA_URL})."
     )
 
 

@@ -447,7 +447,7 @@ def tek_adim_calistir(kaynak_tipi: str, raw_text: str, yuklenen_dosya):
             )
             checkpoint_kaydet(paket_son, adim, None)
             st.session_state["mahsup_tamamlandi"] = True
-            durum_kutusu.success(f"✅ Tüm mahsup adımları tamamlandı (Toplam {adim} adım).")
+            durum_kutusu.success(f"Mahsup tamamlandı (Toplam {adim} adım).")
             return
 
         ex = eksikler[ex_idx]
@@ -487,7 +487,7 @@ def tek_adim_calistir(kaynak_tipi: str, raw_text: str, yuklenen_dosya):
                 durum = "Eksik Sıfırlandı (GİB Sorgusu Yok)"
             else:
                 fa["Kalan"] = 0.0
-                durum = "Fazla Sıfırlandı — Eksik Devam Ediyor (GİB Sorgusu Yok)"
+                durum = "Fazla Sıfırlandı - Eksik Devam Ediyor (GİB Sorgusu Yok)"
         else:
             tmp_dir = tempfile.mkdtemp()
             gecikme_fn = _onbellekli_gecikme_sarmala(ref_state)
@@ -516,7 +516,7 @@ def tek_adim_calistir(kaynak_tipi: str, raw_text: str, yuklenen_dosya):
                 try:
                     aktif_baglam["asama"] = "gecikme_hesapla"
                     durum_kutusu.info(
-                        f"🔄 Adım {siradaki_adim}: {ex['GB NO']} ({ex_kalan:.2f} TL) "
+                        f"Adım {siradaki_adim}: {ex['GB NO']} ({ex_kalan:.2f} TL) "
                         f"için GİB gecikme zammı sorgulanıyor..."
                     )
                     (faiz_tam, page), sure_sn, deneme_no = gib_cagrisi_guvenli(
@@ -546,7 +546,7 @@ def tek_adim_calistir(kaynak_tipi: str, raw_text: str, yuklenen_dosya):
                     else:
                         aktif_baglam["asama"] = "anapara_ters_cozum"
                         durum_kutusu.info(
-                            f"🔄 Adım {siradaki_adim}: Fazla yetersiz ({fa_kalan:.2f} TL). "
+                            f"Adım {siradaki_adim}: Fazla yetersiz ({fa_kalan:.2f} TL). "
                             f"Ters çözüm ile ana para bulunuyor..."
                         )
                         (ana_para, faiz, page), sure_sn, deneme_no = (
@@ -612,11 +612,11 @@ def tek_adim_calistir(kaynak_tipi: str, raw_text: str, yuklenen_dosya):
         if kalan_eksik_var and kalan_fazla_var:
             st.session_state["onay_bekleniyor"] = True
             durum_kutusu.info(
-                f"⏸️ Adım {adim} tamamlandı. Sonraki adıma geçmek için aşağıdan onay verin."
+                f"Adım {adim} tamamlandı. Sonraki adıma geçmek için aşağıdan onay verin."
             )
         else:
             st.session_state["mahsup_tamamlandi"] = True
-            durum_kutusu.success(f"✅ Mahsup tamamlandı (Toplam {adim} adım).")
+            durum_kutusu.success(f"Mahsup tamamlandı (Toplam {adim} adım).")
     except Exception as e:
         tb_text = traceback.format_exc()
         _log(f"KRİTİK HATA: {type(e).__name__}: {e}")
@@ -695,7 +695,7 @@ yedek_paket, yedek_adim, yedek_not = son_paketi_getir()
 
 if st.session_state.get("onay_bekleniyor", False) and yedek_paket:
     st.divider()
-    st.subheader(f"Adım {yedek_adim} tamamlandı — Devam etmek istiyor musunuz?")
+    st.subheader(f"Adım {yedek_adim} tamamlandı - Devam etmek istiyor musunuz?")
     col_evet, col_hayir = st.columns(2)
     with col_evet:
         if st.button("Evet, Sonraki Adıma Geç", type="primary", key="onay_evet"):
@@ -709,21 +709,4 @@ if st.session_state.get("onay_bekleniyor", False) and yedek_paket:
 
 if yedek_paket:
     try:
-        islemler_g, eksikler_g, fazlalar_g, adim_g, _, _ = (
-            excel_paketi_yukle_kaynaktan(io.BytesIO(yedek_paket))
-        )
-        if islemler_g:
-            st.subheader("Mahsup İşlemleri (Alt Alta)")
-            st.dataframe(pd.DataFrame(islemler_g), use_container_width=True)
-        ozet_rows = [
-            {
-                "GB NO": x["GB NO"],
-                "Tip": "Eksik",
-                "Tarih": str(x["Tarih"]),
-                "İlk Tutar": x["Ilk_Tutar"],
-                "Kalan": x["Kalan"],
-            }
-            for x in eksikler_g
-        ] + [
-            {
-                "GB
+        islemler_

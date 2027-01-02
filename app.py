@@ -1,8 +1,8 @@
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from datetime import date, datetime
 import io
 import json
 import os
+import signal
 import tempfile
 import time
 import pandas as pd
@@ -12,8 +12,8 @@ from playwright.sync_api import sync_playwright
 import hesap_motoru as _hm
 
 MAX_SATIR = 20
-GECIKME_TIMEOUT_SN = 75       # Normal sorgu için sert üst sınır
-TERS_COZUM_TIMEOUT_SN = 150    # Ters çözüm için sert üst sınır
+GECIKME_TIMEOUT_SN = 75       # Normal sorgu için üst sınır
+TERS_COZUM_TIMEOUT_SN = 150    # Ters çözüm için üst sınır
 MAX_DENEME = 1                 # Uzun beklemeyi önlemek için varsayılan deneme sayısı
 CHECKPOINT_DIR = os.path.join(tempfile.gettempdir(), "gb_mahsup_checkpoints")
 CHECKPOINT_PATH = os.path.join(CHECKPOINT_DIR, "son_paket.xlsx")
@@ -272,7 +272,11 @@ def excel_paketi_yukle(uploaded_file):
     )
 
 
-def gib_cagrisi_sert_timeout(
+def _alarm_handler(signum, frame):
+    raise TimeoutError("GİB çağrısı üst süre sınırını aştı.")
+
+
+def gib_cagrisi_guvenli(
     fn,
     context,
     page,
@@ -280,30 +284,25 @@ def gib_cagrisi_sert_timeout(
     timeout_sn,
     deneme=MAX_DENEME,
 ):
-    """Asılı kalan GİB çağrısında beklemeyi keser; sayfa bozulursa yeniler."""
+    """Ana thread'de (greenlet uyumlu) zaman aşımı ve sayfa yenilemeli çağrı."""
+    has_alarm = hasattr(signal, "SIGALRM")
     son_hata = None
+
     for deneme_no in range(1, deneme + 1):
-        pool = ThreadPoolExecutor(max_workers=1)
-        future = pool.submit(fn, context, page, *args)
         try:
-            sonuc = future.result(timeout=timeout_sn)
-            pool.shutdown(wait=False)
-            return sonuc
-        except FuturesTimeoutError:
-            son_hata = TimeoutError(
-                f"GİB çağrısı {timeout_sn} sn içinde yanıt vermedi (deneme {deneme_no}/{deneme})."
-            )
-            pool.shutdown(wait=False, cancel_futures=True)
-            try:
-                page.close()
-            except Exception:
-                pass
-            if deneme_no < deneme:
-                time.sleep(1.5)
-                page = _hm.gib_sayfa_ac(context)
+            context.set_default_timeout(timeout_sn * 1000)
+            page.set_default_timeout(timeout_sn * 1000)
+        except Exception:
+            pass
+
+        old_handler = None
+        if has_alarm:
+            old_handler = signal.signal(signal.SIGALRM, _alarm_handler)
+            signal.alarm(int(timeout_sn))
+        try:
+            return fn(context, page, *args)
         except Exception as e:
             son_hata = e
-            pool.shutdown(wait=False, cancel_futures=True)
             if deneme_no < deneme:
                 time.sleep(1.5)
                 try:
@@ -311,6 +310,11 @@ def gib_cagrisi_sert_timeout(
                 except Exception:
                     pass
                 page = _hm.gib_sayfa_ac(context)
+        finally:
+            if has_alarm:
+                signal.alarm(0)
+                signal.signal(signal.SIGALRM, old_handler)
+
     raise son_hata
 
 
@@ -471,7 +475,7 @@ if st.button(buton_etiketi, type="primary"):
                         durum_kutusu.info(
                             f"🔄 Adım {siradaki_adim}: {ex['GB NO']} ({ex_kalan:.2f} TL) için GİB sorgulanıyor (max {gecikme_timeout} sn)..."
                         )
-                        faiz_tam, page = gib_cagrisi_sert_timeout(
+                        faiz_tam, page = gib_cagrisi_guvenli(
                             _hm.gecikme_hesapla,
                             context,
                             page,
@@ -494,7 +498,7 @@ if st.button(buton_etiketi, type="primary"):
                             durum_kutusu.info(
                                 f"🔄 Adım {siradaki_adim}: Ters çözüm ile ana para bulunuyor (max {ters_timeout} sn)..."
                             )
-                            ana_para, faiz, page = gib_cagrisi_sert_timeout(
+                            ana_para, faiz, page = gib_cagrisi_guvenli(
                                 _hm.anapara_ters_cozum,
                                 context,
                                 page,

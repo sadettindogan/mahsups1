@@ -19,10 +19,6 @@ RATE_LIMIT_IFADELERI = (
     "çok fazla istek",
     "too many requests",
     "daha sonra deneyiniz",
-    "hata",
-    "bulunamadı",
-    "geçersiz",
-    "oturum",
     "captcha",
     "engell",
 )
@@ -204,10 +200,8 @@ def _pdf_butonunu_bekle(page, timeout_ms: int = PDF_BUTTON_TIMEOUT_MS):
         if uyari:
             son_uyari = uyari
             low = uyari.lower()
-            if "servis istek limiti" in low or "istek limiti" in low:
-                raise GibRateLimitError(f"GİB rate limit: {uyari}")
             if any(k in low for k in RATE_LIMIT_IFADELERI):
-                raise RuntimeError(f"GİB sayfa uyarısı: {uyari}")
+                raise GibRateLimitError(f"GİB rate limit: {uyari}")
         btn = page.query_selector("#exportPdfButton")
         if btn:
             try:
@@ -303,6 +297,8 @@ def gib_sorgu_kurtarmali(context, page, tmp_dir, kalemler, etiket, ilk_mi=False)
             raise
         except Exception as e:
             son_hata = str(e)
+            if any(k in son_hata.lower() for k in RATE_LIMIT_IFADELERI):
+                raise GibRateLimitError(son_hata) from e
             try:
                 page = gib_sayfa_ac(context, page)
             except Exception as e2:

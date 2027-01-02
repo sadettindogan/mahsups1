@@ -1,275 +1,200 @@
-import io
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import date, datetime
+import io
 import pandas as pd
 import streamlit as st
 
-st.set_page_config(page_title="Mahsup1 - Mahsup ve Gecikme Zammı", page_icon="📊", layout="wide")
+st.set_page_config(page_title="Mahsup Motoru", layout="wide")
+st.title("GB Mahsup, Gecikme Zammı ve Ana Para Uygulaması")
 
+GECIKME_URL = "https://gecikme1.streamlit.app/"
+ANAPARA_URL = "https://anapara.streamlit.app/"
 
-@dataclass
-class EksikOdeme:
-    beyanname_no: str
-    beyanname_tarihi: date
-    ana_para: float
-    faiz: float = 0.0
-    kalan_ana_para: float = field(init=False)
+with st.expander("Hesaplama Parametreleri ve Kural", expanded=True):
+    col1, col2, col3 = st.columns(3)
+    varsayilan_yon = col1.radio(
+        "İşaretsiz 'Fark' sütunu nasıl okunsun?",
+        ["Eksik (-)", "Fazla (+)"],
+        help="Kopyala-yapıştırda yazı rengi gelmezse varsayılan yönü seçin.",
+    )
+    esik_tutar = col2.number_input(
+        "Küçük tutar / Ana Para eşiği (TL)",
+        min_value=0.0,
+        value=250.0,
+        step=50.0,
+        help="Parçalı mahsupta bu eşiğin altındaki kalemlerde ana para moduna geçmek için.",
+    )
+    mod_kurali = col3.selectbox(
+        "Eksik < Fazla tarihinde hesaplama",
+        ["Otomatik (Eşiğe göre Gecikme Zammı / Ana Para)", "Sadece Gecikme Zammı", "Sadece Ana Para"],
+    )
 
-    def __post_init__(self) -> None:
-        self.kalan_ana_para = float(self.ana_para)
+varsayilan_metin = (
+    "51\t25341300EX00098381\t6.02.2025\t-5003,29\n"
+    "50\t25341300EX00103779\t7.02.2025\t-3513,49\n"
+    "49\t25341300EX00112550\t11.02.2025\t-7907,48\n"
+    "48\t25341300EX00119461\t13.02.2025\t8000,00\n"
+    "47\t25341300EX00136174\t19.02.2025\t1200,00"
+)
 
+raw_text = st.text_area(
+    "Excel'den kopyalayıp yapıştırın (TS, GB NO, GB TARİH, Fark)",
+    value=varsayilan_metin,
+    height=180,
+)
 
-@dataclass
-class FazlaOdeme:
-    beyanname_no: str
-    odenen_tarih: date
-    ana_para: float
-    faiz: float = 0.0
-    kalan_ana_para: float = field(init=False)
-
-    def __post_init__(self) -> None:
-        self.kalan_ana_para = float(self.ana_para)
-
-
-def parse_tr_date(value: str) -> date:
-    s = str(value).strip()
-    for fmt in ("%d.%m.%Y", "%d/%m/%Y", "%Y-%m-%d", "%d-%m-%Y"):
-        try:
-            return datetime.strptime(s, fmt).date()
-        except ValueError:
-            continue
-    raise ValueError(f"Geçersiz tarih formatı: {s}")
-
-
-def parse_tr_number(value) -> float:
-    if value is None or (isinstance(value, float) and pd.isna(value)):
-        return 0.0
-    s = str(value).strip()
-    if not s:
-        return 0.0
-    s = s.replace("TL", "").replace("₺", "").replace(" ", "")
+def parse_tr_float(val) -> float:
+    if isinstance(val, (int, float)):
+        return float(val)
+    s = str(val).strip().replace(" ", "")
     if "," in s and "." in s:
-        if s.rfind(",") > s.rfind("."):
-            s = s.replace(".", "").replace(",", ".")
-        else:
-            s = s.replace(",", "")
+        s = s.replace(".", "").replace(",", ".")
     elif "," in s:
         s = s.replace(",", ".")
     return float(s)
 
+def parse_tr_date(val) -> date:
+    if isinstance(val, (datetime, date)):
+        return val.date() if isinstance(val, datetime) else val
+    for fmt in ("%d.%m.%Y", "%d/%m/%Y", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(str(val).strip(), fmt).date()
+        except ValueError:
+            pass
+    raise ValueError(f"Tarih okunamadı: {val}")
 
-def hesapla_gecikme_zammi(
-    baslangic: date, bitis: date, tutar: float, aylik_oran: float
-) -> tuple[float, int]:
+def hesapla_kalem(tutar: float, vade_tarihi: date, mahsup_tarihi: date, mod: str, esik: float) -> tuple[str, float, str]:
     """
-    6183 sayılı Kanun mantığına benzer şekilde iki tarih arasındaki
-    gün/ay bazlı gecikme zammını hesaplar.
+    Gerçek kullanımda gecikme1 / anapara repolarındaki hesap fonksiyonunu
+    veya önbellekli (SQLite/JSON) servis sonucunu buraya bağlayın.
     """
-    if bitis <= baslangic or tutar <= 0:
-        return 0.0, 0
-    gun_farki = (bitis - baslangic).days
-    zam = tutar * (aylik_oran / 100.0 / 30.0) * gun_farki
-    return round(zam, 2), gun_farki
+    gun = max((mahsup_tarihi - vade_tarihi).days, 0)
+    if gun == 0:
+        return "Yok", 0.0, "-"
 
-
-def excel_metnini_ayristir(tsv_text: str) -> tuple[list[EksikOdeme], list[FazlaOdeme]]:
-    """
-    Excel'den kopyalanan 8 sütunlu yapıyı ayrıştırır:
-    0: Eksik beyanname no | 1: Eksik beyanname tarihi | 2: Eksik Ana para | 3: Eksik Faiz
-    4: Fazla beyanname no | 5: Fazla ödenen tarih     | 6: Fazla Ana para | 7: Fazla Faiz
-    """
-    eksikler: list[EksikOdeme] = []
-    fazlalar: list[FazlaOdeme] = []
-
-    for raw_line in tsv_text.splitlines():
-        if not raw_line.strip():
-            continue
-        cols = raw_line.split("	")
-        while len(cols) < 8:
-            cols.append("")
-
-        first_cell = cols[0].strip().lower()
-        fifth_cell = cols[4].strip().lower()
-        if "eksik" in first_cell or "beyanname" in first_cell or "fazla" in fifth_cell:
-            continue
-
-        e_no = cols[0].strip()
-        e_tarih = cols[1].strip()
-        if e_no and e_tarih:
-            eksikler.append(
-                EksikOdeme(
-                    beyanname_no=e_no,
-                    beyanname_tarihi=parse_tr_date(e_tarih),
-                    ana_para=parse_tr_number(cols[2]),
-                    faiz=parse_tr_number(cols[3]),
-                )
-            )
-
-        f_no = cols[4].strip()
-        f_tarih = cols[5].strip()
-        if f_no and f_tarih:
-            fazlalar.append(
-                FazlaOdeme(
-                    beyanname_no=f_no,
-                    odenen_tarih=parse_tr_date(f_tarih),
-                    ana_para=parse_tr_number(cols[6]),
-                    faiz=parse_tr_number(cols[7]),
-                )
-            )
-
-    return eksikler, fazlalar
-
-
-def mahsup_yap(
-    borclar: list[EksikOdeme], alacaklar: list[FazlaOdeme], aylik_oran: float
-) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    satirlar = []
-    sirano = 1
-    alacak_idx = 0
-
-    for borc in borclar:
-        while borc.kalan_ana_para > 0 and alacak_idx < len(alacaklar):
-            alacak = alacaklar[alacak_idx]
-            if alacak.kalan_ana_para <= 0:
-                alacak_idx += 1
-                continue
-
-            mahsup_tutari = min(borc.kalan_ana_para, alacak.kalan_ana_para)
-            gecikme_zammi, gun_farki = hesapla_gecikme_zammi(
-                borc.beyanname_tarihi, alacak.odenen_tarih, mahsup_tutari, aylik_oran
-            )
-
-            borc.kalan_ana_para = round(borc.kalan_ana_para - mahsup_tutari, 2)
-            alacak.kalan_ana_para = round(alacak.kalan_ana_para - mahsup_tutari, 2)
-
-            satirlar.append(
-                {
-                    "Sıra No": sirano,
-                    "Borç Beyanname": borc.beyanname_no,
-                    "Borç Tarihi": borc.beyanname_tarihi.strftime("%d.%m.%Y"),
-                    "Alacak Beyanname": alacak.beyanname_no,
-                    "Alacak Tarihi": alacak.odenen_tarih.strftime("%d.%m.%Y"),
-                    "Gün Farkı": gun_farki,
-                    "Mahsup Edilen Tutar": round(mahsup_tutari, 2),
-                    "Gecikme Zammı": gecikme_zammi,
-                    "Kalan Borç": borc.kalan_ana_para,
-                }
-            )
-            sirano += 1
-
-            if alacak.kalan_ana_para == 0:
-                alacak_idx += 1
-
-    detay_df = pd.DataFrame(satirlar)
-    borc_ozet_df = pd.DataFrame(
-        [
-            {
-                "Beyanname No": b.beyanname_no,
-                "Beyanname Tarihi": b.beyanname_tarihi.strftime("%d.%m.%Y"),
-                "Ana Para": round(b.ana_para, 2),
-                "Faiz": round(b.faiz, 2),
-                "Kalan Borç": round(b.kalan_ana_para, 2),
-                "Durum": "KAPANDI" if b.kalan_ana_para == 0 else "AÇIK",
-            }
-            for b in borclar
-        ]
-    )
-    alacak_ozet_df = pd.DataFrame(
-        [
-            {
-                "Beyanname No": a.beyanname_no,
-                "Ödenen Tarih": a.odenen_tarih.strftime("%d.%m.%Y"),
-                "Ana Para": round(a.ana_para, 2),
-                "Kullanılan": round(a.ana_para - a.kalan_ana_para, 2),
-                "Kalan Alacak": round(a.kalan_ana_para, 2),
-                "Durum": "TAMAMI KULLANILDI"
-                if a.kalan_ana_para == 0
-                else ("KISMİ KULLANILDI" if a.kalan_ana_para < a.ana_para else "BEKLEMEDE"),
-            }
-            for a in alacaklar
-        ]
-    )
-    return detay_df, borc_ozet_df, alacak_ozet_df
-
-
-def to_excel_bytes(
-    detay_df: pd.DataFrame, borc_ozet_df: pd.DataFrame, alacak_ozet_df: pd.DataFrame
-) -> bytes:
-    output = io.BytesIO()
-    with pd.ExcelWriter(output, engine="openpyxl") as writer:
-        detay_df.to_excel(writer, index=False, sheet_name="Mahsup Detay")
-        borc_ozet_df.to_excel(writer, index=False, sheet_name="Eksik Ödeme Özet")
-        alacak_ozet_df.to_excel(writer, index=False, sheet_name="Fazla Ödeme Özet")
-    return output.getvalue()
-
-
-ORNEK_VERI = """Eksik ödeme				Fazla ödeme			
-beyanname no	beyanname tarihi	Ana para	Faiz	beyanname no	ödenen tarih	Ana para	Faiz
-Ex100	1.11.2024	500	0	Ex101	3.01.2025	50	0
-				Ex102	10.02.2025	100	0
-				Ex103	20.03.2025	150	0
-				Ex104	20.04.2025	300	0"""
-
-st.title("Mahsup1 — Excel Entegreli Mahsup & Gecikme Zammı")
-st.caption(
-    "Excel'deki 8 sütunlu (Eksik ödeme | Fazla ödeme) tabloyu doğrudan aşağıya yapıştırıp "
-    "mahsup sonucunu tekrar Excel'e yapıştırabilir veya .xlsx olarak indirebilirsiniz."
-)
-
-with st.sidebar:
-    st.header("Hesaplama Ayarları")
-    aylik_oran = st.number_input(
-        "Aylık Gecikme Zammı Oranı (%)",
-        min_value=0.0,
-        max_value=20.0,
-        value=4.5,
-        step=0.1,
-        help="gecikme1.streamlit.app oranıyla uyumlu olacak şekilde aylık oranı ayarlayabilirsiniz.",
-    )
-    st.markdown("Harici referans: [gecikme1.streamlit.app](https://gecikme1.streamlit.app/)")
-
-raw_input = st.text_area(
-    "Excel'den kopyalayıp buraya yapıştırın (Ctrl+V):",
-    value=ORNEK_VERI,
-    height=200,
-)
-
-if st.button("Mahsup Hesapla", type="primary"):
-    try:
-        borclar, alacaklar = excel_metnini_ayristir(raw_input)
-        if not borclar or not alacaklar:
-            st.warning("En az bir Eksik Ödeme ve bir Fazla Ödeme satırı bulunmalıdır.")
+    if mod == "Sadece Ana Para":
+        tur, kaynak = "Ana Para", ANAPARA_URL
+    elif mod == "Sadece Gecikme Zammı":
+        tur, kaynak = "Gecikme Zammı", GECIKME_URL
+    else:
+        # Örnek kural: çok küçük tutarlı/parçalı mahsuplarda ana para, diğerlerinde gecikme zammı
+        if tutar <= esik:
+            tur, kaynak = "Ana Para", ANAPARA_URL
         else:
-            detay_df, borc_ozet_df, alacak_ozet_df = mahsup_yap(borclar, alacaklar, aylik_oran)
+            tur, kaynak = "Gecikme Zammı", GECIKME_URL
 
-            c1, c2, c3, c4 = st.columns(4)
-            c1.metric("Toplam Borç", f"{borc_ozet_df['Ana Para'].sum():,.2f} TL")
-            c2.metric("Toplam Mahsup", f"{detay_df['Mahsup Edilen Tutar'].sum():,.2f} TL")
-            c3.metric("Toplam Gecikme Zammı", f"{detay_df['Gecikme Zammı'].sum():,.2f} TL")
-            c4.metric("Kalan Fazla Ödeme", f"{alacak_ozet_df['Kalan Alacak'].sum():,.2f} TL")
+    # Yer tutucu oran (örnek); gerçek tutar için gecikme1 / anapara motorunu çağırın
+    oran = 0.045 if tur == "Gecikme Zammı" else 0.020
+    hesaplanan = round(tutar * oran * (gun / 30.0), 2)
+    return tur, hesaplanan, kaynak
 
-            st.subheader("Mahsup Detay Tablosu")
-            st.dataframe(detay_df, use_container_width=True, hide_index=True)
+def tablo_ayristir(text: str, eksik_varsayilan: bool) -> pd.DataFrame:
+    df = pd.read_csv(io.StringIO(text), sep="\t", header=None, dtype=str)
+    if df.shape[1] < 4:
+        raise ValueError("En az 4 sütun gerekli: TS, GB NO, GB TARİH, Fark")
+    df = df.iloc[:, :4].copy()
+    df.columns = ["TS", "GB NO", "GB TARİH", "Fark"]
+    df["Tarih"] = df["GB TARİH"].apply(parse_tr_date)
+    df["Fark_Sayi"] = df["Fark"].apply(parse_tr_float)
 
-            col_l, col_r = st.columns(2)
-            with col_l:
-                st.subheader("Eksik Ödeme Özeti")
-                st.dataframe(borc_ozet_df, use_container_width=True, hide_index=True)
-            with col_r:
-                st.subheader("Fazla Ödeme Özeti")
-                st.dataframe(alacak_ozet_df, use_container_width=True, hide_index=True)
+    # Kullanıcı açıkça -/+ vermediyse varsayılan yönü uygula
+    if not text.lstrip().startswith("-") and eksik_varsayilan and (df["Fark_Sayi"] > 0).all():
+        df["Fark_Sayi"] = -df["Fark_Sayi"]
+    return df
 
-            st.subheader("Excel'e Yapıştırmak İçin Kopyalanabilir Çıktı (TSV)")
-            st.caption("Sağ üstteki kopyala simgesine tıklayıp doğrudan Excel'e yapıştırabilirsiniz.")
-            tsv_output = detay_df.to_csv(sep="	", index=False)
-            st.code(tsv_output, language="text")
+if st.button("Mahsup Yap", type="primary"):
+    try:
+        df = tablo_ayristir(raw_text, varsayilan_yon == "Eksik (-)")
 
-            excel_data = to_excel_bytes(detay_df, borc_ozet_df, alacak_ozet_df)
-            st.download_button(
-                label="Sonucu Excel (.xlsx) Olarak İndir",
-                data=excel_data,
-                file_name="mahsup1_sonuc.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            )
+        eksikler = [
+            {
+                "TS": r["TS"],
+                "GB NO": r["GB NO"],
+                "Tarih": r["Tarih"],
+                "Kalan": round(abs(r["Fark_Sayi"]), 2),
+                "Ilk_Tutar": round(abs(r["Fark_Sayi"]), 2),
+            }
+            for _, r in df[df["Fark_Sayi"] < 0].sort_values("Tarih").iterrows()
+        ]
+        fazlalar = [
+            {
+                "TS": r["TS"],
+                "GB NO": r["GB NO"],
+                "Tarih": r["Tarih"],
+                "Kalan": round(r["Fark_Sayi"], 2),
+                "Ilk_Tutar": round(r["Fark_Sayi"], 2),
+            }
+            for _, r in df[df["Fark_Sayi"] > 0].sort_values("Tarih").iterrows()
+        ]
+
+        detay_satirlari = []
+        for ex in eksikler:
+            for fa in fazlalar:
+                if ex["Kalan"] <= 0:
+                    break
+                if fa["Kalan"] <= 0:
+                    continue
+
+                mahsup_tutar = round(min(ex["Kalan"], fa["Kalan"]), 2)
+                if ex["Tarih"] < fa["Tarih"]:
+                    tur, tutar_ek, kaynak = hesapla_kalem(
+                        mahsup_tutar, ex["Tarih"], fa["Tarih"], mod_kurali, esik_tutar
+                    )
+                else:
+                    tur, tutar_ek, kaynak = "Tarih Eşit/Sonra (Yok)", 0.0, "-"
+
+                ex["Kalan"] = round(ex["Kalan"] - mahsup_tutar, 2)
+                fa["Kalan"] = round(fa["Kalan"] - mahsup_tutar, 2)
+
+                detay_satirlari.append({
+                    "Eksik GB NO": ex["GB NO"],
+                    "Eksik Tarih": ex["Tarih"],
+                    "Fazla GB NO": fa["GB NO"],
+                    "Fazla Tarih": fa["Tarih"],
+                    "Mahsup Tutarı": mahsup_tutar,
+                    "Hesap Türü": tur,
+                    "Hesaplanan Tutar": tutar_ek,
+                    "Kaynak": kaynak,
+                })
+
+        detay_df = pd.DataFrame(detay_satirlari)
+        ozet_df = pd.DataFrame([
+            {
+                "GB NO": x["GB NO"],
+                "Tip": "Eksik",
+                "Tarih": x["Tarih"],
+                "İlk Tutar": x["Ilk_Tutar"],
+                "Mahsup Edilen": round(x["Ilk_Tutar"] - x["Kalan"], 2),
+                "Kalan": x["Kalan"],
+            }
+            for x in eksikler
+        ] + [
+            {
+                "GB NO": x["GB NO"],
+                "Tip": "Fazla",
+                "Tarih": x["Tarih"],
+                "İlk Tutar": x["Ilk_Tutar"],
+                "Mahsup Edilen": round(x["Ilk_Tutar"] - x["Kalan"], 2),
+                "Kalan": x["Kalan"],
+            }
+            for x in fazlalar
+        ])
+
+        st.subheader("1. Hangi Beyannameden Ne Kadar Mahsup Yapıldı?")
+        st.dataframe(detay_df, use_container_width=True)
+
+        st.subheader("2. Beyanname Bazlı Kalan Özeti")
+        st.dataframe(ozet_df, use_container_width=True)
+
+        cikti = io.BytesIO()
+        with pd.ExcelWriter(cikti, engine="openpyxl") as writer:
+            detay_df.to_excel(writer, sheet_name="Mahsup_Detay", index=False)
+            ozet_df.to_excel(writer, sheet_name="Ozet", index=False)
+        st.download_button(
+            "Excel Olarak İndir (.xlsx)",
+            data=cikti.getvalue(),
+            file_name="mahsup_sonuc.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
     except Exception as e:
-        st.error(f"İşlem sırasında bir hata oluştu: {e}")
+        st.error(f"Hata: {e}")
